@@ -235,6 +235,20 @@ pub fn summary() -> Result<Value, String> {
     )
 }
 
+/// 决策读：1999 活动进度审计证据（read-1999-audit，只读 state\1999-progress-audit 最新结果）。
+/// 回执是内核信封原样（ok/exit/data 含 Found/File/Ts/EventKey/EventTip/Verdict/Acked/Apply/Model/Text/HasPng）。
+pub fn audit_evidence() -> Result<Value, String> {
+    let root = root()?;
+    call_verb(&root, "read-1999-audit", &json!({}), &[])
+}
+
+/// 诊断打包：pack-diagnostics（临时目录预览 zip，搬自 C# 面板 PackDiag 那一档，不带体检）。
+/// 回执是内核信封原样（ok/exit/data 含 Ok/Zip/Error/Logs/Supervision）。打包要起 pwsh + Compress-Archive，给足 120s。
+pub fn pack_diagnostics() -> Result<Value, String> {
+    let root = root()?;
+    call_verb_t(&root, "pack-diagnostics", &json!({}), &[], 120)
+}
+
 /// 从 summary 里取插件 id 表（给 start_round 做白名单）。
 fn game_ids(root: &Path) -> Vec<String> {
     match call_verb(
@@ -419,6 +433,27 @@ pub fn vision_ask(game: Option<String>) -> Result<Value, String> {
 mod selftest {
     use super::*;
 
+    // 环境变量是进程全局的：cargo test 在同一进程里并行跑测试，两个测试各自 set/remove
+    // GDOPS_ROOT 会互相偷根——2026-12-13 实测 summary_reads_kernel 的 remove_var 落进
+    // control_guards 中段，stop_round 解析回真实仓库、对真任务跑了 -Stop（这次只是
+    // Ready=不用停；2026-11-21 那次同根因是真点火）。这把锁把改环境的测试整段串行化。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        // 中毒也继续：一个测试失败不该连坐下一个测试。
+        ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // 根目录钉定：会起脚本的动作（start_round/stop_round）前断言解析根就是 fixture——
+    // 竞态若再现，宁可这里当场失败，也绝不拿真实仓库跑控制动词。
+    fn assert_root_is_fixture(want: &Path, what: &str) {
+        let got = root();
+        assert!(
+            matches!(&got, Ok(p) if p.as_path() == want),
+            "{what}：GDOPS_ROOT 失守，解析根={got:?} 而 fixture={want:?}——拒绝继续"
+        );
+    }
+
     fn fixture_root(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("gdops-selftest-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -431,6 +466,7 @@ mod selftest {
 
     #[test]
     fn control_guards() {
+        let _env = env_guard();
         let root = fixture_root("guards");
         // 活锁：pid 用本测试进程，pid_alive 一定为真。
         fs::write(
@@ -440,12 +476,15 @@ mod selftest {
         .unwrap();
         std::env::set_var("GDOPS_ROOT", &root);
 
+        assert_root_is_fixture(&root, "start_round 前");
         let e = start_round(None).unwrap_err();
         assert!(e.contains("已有一轮在跑"), "start_round 该被活锁挡住，实得：{e}");
 
+        // 旗标名校验先于 root()，这一步不碰环境、不起进程。
         let e = mark_flag("bad-name".to_string()).unwrap_err();
         assert!(e.contains("旗标名不合法"), "mark_flag 该拒绝畸形旗标，实得：{e}");
 
+        assert_root_is_fixture(&root, "stop_round 前");
         let e = stop_round().unwrap_err();
         assert!(e.contains("run-via-task.ps1"), "stop_round 缺脚本该说清楚，实得：{e}");
 
@@ -488,6 +527,7 @@ mod selftest {
     // 用法：$env:GDOPS_SELFTEST_ROOT='<仓库根>'; cargo test --lib summary_reads_kernel -- --nocapture
     #[test]
     fn summary_reads_kernel() {
+        let _env = env_guard();
         let Ok(root) = std::env::var("GDOPS_SELFTEST_ROOT") else {
             eprintln!("SKIP：没设 GDOPS_SELFTEST_ROOT（这不是失败）");
             return;
@@ -501,6 +541,53 @@ mod selftest {
         let games: Vec<&str> = text.iter().filter(|l| l.starts_with("GAME|")).copied().collect();
         eprintln!("GAMES={games:?}");
         assert!(!games.is_empty(), "GAME 行为空（这棵树零插件也算合法，但本测试要两路仓库）");
+        std::env::remove_var("GDOPS_ROOT");
+        std::env::remove_var("GDOPS_SELFTEST_ROOT");
+    }
+
+    // 决策读：read-1999-audit 走真内核。只在显式给了 GDOPS_SELFTEST_ROOT 时跑（默认跳过）。
+    // 约定：回执 ok=true 且 data 是对象；有审计结果时 Found 必须是布尔 true 且带 Verdict/Text 字段，
+    // 没结果时 Found=false 也合法（这是一棵还没跑过审计的树）。
+    #[test]
+    fn audit_evidence_reads_kernel() {
+        let _env = env_guard();
+        let Ok(root) = std::env::var("GDOPS_SELFTEST_ROOT") else {
+            eprintln!("SKIP：没设 GDOPS_SELFTEST_ROOT（这不是失败）");
+            return;
+        };
+        std::env::set_var("GDOPS_ROOT", &root);
+        let v = audit_evidence().expect("read-1999-audit 该跑通");
+        assert_eq!(v["ok"], json!(true), "内核回执 ok 不是 true：{v}");
+        let d = v["data"].as_object().expect("缺 data 对象");
+        match d.get("Found").and_then(|x| x.as_bool()) {
+            Some(true) => {
+                assert!(d.get("Verdict").is_some(), "Found=true 却缺 Verdict：{v}");
+                assert!(d.get("Text").is_some(), "Found=true 却缺 Text：{v}");
+                eprintln!("AUDIT File={} Verdict={}", d.get("File").and_then(|x| x.as_str()).unwrap_or("?"), d.get("Verdict").and_then(|x| x.as_str()).unwrap_or("?"));
+            }
+            Some(false) => eprintln!("AUDIT Found=false（此树还没有审计结果）"),
+            other => panic!("Found 不是布尔：{other:?} / {v}"),
+        }
+        std::env::remove_var("GDOPS_ROOT");
+        std::env::remove_var("GDOPS_SELFTEST_ROOT");
+    }
+
+    // 收尾（诊断）：pack-diagnostics 走真内核。只在显式给了 GDOPS_SELFTEST_ROOT 时跑（默认跳过）。
+    #[test]
+    fn pack_diagnostics_reads_kernel() {
+        let _env = env_guard();
+        let Ok(root) = std::env::var("GDOPS_SELFTEST_ROOT") else {
+            eprintln!("SKIP：没设 GDOPS_SELFTEST_ROOT（这不是失败）");
+            return;
+        };
+        std::env::set_var("GDOPS_ROOT", &root);
+        let v = pack_diagnostics().expect("pack-diagnostics 该跑通");
+        assert_eq!(v["ok"], json!(true), "内核回执 ok 不是 true：{v}");
+        let d = v["data"].as_object().expect("缺 data 对象");
+        assert_eq!(d.get("Ok"), Some(&json!(true)), "打包没成：{v}");
+        let zip = d.get("Zip").and_then(|x| x.as_str()).unwrap_or("");
+        assert!(!zip.is_empty() && std::path::Path::new(zip).is_file(), "zip 不存在：{zip}");
+        eprintln!("DIAG ZIP={zip}");
         std::env::remove_var("GDOPS_ROOT");
         std::env::remove_var("GDOPS_SELFTEST_ROOT");
     }

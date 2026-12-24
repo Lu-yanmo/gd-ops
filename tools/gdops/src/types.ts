@@ -47,7 +47,6 @@ export interface AppInfo {
 }
 
 /* ── 只读实况快照（Rust live_snapshot 直出，字段名与后端 json 一一对应） ── */
-export interface ProcRow { name: string; running: boolean }
 export interface HistoryRow { time: string; game: string; plan: string; status: string; dur: string; detail: string }
 export interface ShotRow { path: string; ageSecs: number; kind: string }
 export interface SnapshotLog {
@@ -85,17 +84,12 @@ export interface Snapshot {
   arch: string;
   settingsPresent?: boolean;
   modules?: string[];
-  procs?: ProcRow[];
   log?: SnapshotLog | null;
   history?: HistoryRow[];
   lastNotice?: { time: string; title: string; text: string; level: string } | null;
-  arkGate?: { date: string; stage: string; entered: boolean; evidence: string } | null;
-  plans?: { ark: string | null; r1999: string | null };
   shots?: ShotRow[];
   run?: RunLock | null;
-  supervision?: { file: string; ageSecs: number; beats: number } | null;
   vision?: { calls: number; ageSecs: number } | null;
-  audit?: { file: string; ageSecs: number } | null;
 }
 
 /* ── 助手通道（MAA / M9A）：Rust assist_* 直出；数值与键名一一对应 ── */
@@ -211,6 +205,7 @@ export interface M9aInst {
   taskItems?: { name: string; entry?: string; option?: M9aOptionNode[] }[];
   resource?: string;
   controller?: string;
+  currentController?: number; // CurrentController 数字原值；与显示名一起用于并发基准校验
   preset?: string;
   keepEmptyTaskQueue?: boolean;
   resourceOptions?: M9aOptionNode[];
@@ -300,3 +295,22 @@ export interface AssistState {
   m9a: M9aState | null;
   note?: string;
 }
+
+// 完整设置：后端只投影安全字段；base 是打开抽屉时的原值，用于拒绝过期草稿。
+export interface SettingsChoice { value: string | number; label: string }
+export interface SettingsItem {
+  key: string;
+  label: string;
+  control: 'select' | 'multi' | 'toggle' | 'readonly' | 'secret' | 'weekday' | 'farm';
+  value: unknown;
+  base: unknown;
+  choices: SettingsChoice[];
+  stageChoices?: SettingsChoice[]; // farm 控件专用，避免把关卡混进材料候选
+  status: 'known' | 'missing' | 'wrong_type';
+  writable: boolean;
+  danger: boolean;
+  hint: string;
+}
+export interface SettingsGroup { id: string; label: string; hint: string; items: SettingsItem[] }
+export interface SettingsModel { ok: boolean; settingsPresent: boolean; groups: SettingsGroup[]; note?: string }
+export interface SettingsEdit { key: string; value: unknown; base: unknown }

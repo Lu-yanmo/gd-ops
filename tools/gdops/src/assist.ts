@@ -4,7 +4,7 @@
 import { $, esc, now } from './util';
 import type { Bridge } from './bridge';
 import { openModal } from './modal';
-import type { AssistState, MaaState, M9aState } from './types';
+import type { AssistState, MaaState, M9aState, SettingsEdit } from './types';
 
 type Tab = 'maa' | 'm9a';
 
@@ -237,7 +237,12 @@ function shellFoot(): string {
 function render(): void {
   const body = document.getElementById('aBody');
   if (!body) return;
-  body.innerHTML = view === 'maa' ? maaHtml(data && data.maa) : m9aHtml(data && data.m9a);
+  if (!data && busy) {
+    // 等 assist_state 回来时显示读取中，不再把「读不出（没回数据）」误当成了结论。
+    body.innerHTML = '<div class="asNote mut">正在读取现状（MAA 队列 / M9A 实例 / MuMu 状态）…</div>';
+  } else {
+    body.innerHTML = view === 'maa' ? maaHtml(data && data.maa) : m9aHtml(data && data.m9a);
+  }
   const tabs = document.querySelectorAll<HTMLElement>('#aTabs [data-tab]');
   tabs.forEach((t) => t.classList.toggle('on', t.dataset.tab === view));
   if (busy) setBusy(true, busyLabel);
@@ -274,34 +279,64 @@ async function reload(): Promise<void> {
   render();
 }
 
+function planBase(key: string): unknown {
+  const plan = (view === 'maa' ? data?.maa?.plan : data?.m9a?.plan) as Record<string, unknown> | undefined;
+  const short = key.split('.').pop() || '';
+  return plan && Object.prototype.hasOwnProperty.call(plan, short) ? plan[short] : null;
+}
+
+function stageValues(value: unknown): string[] {
+  const values = typeof value === 'string'
+    ? value.split(/[,，、;；\s]+/)
+    : Array.isArray(value) ? value : [];
+  return Array.from(new Set(values.map((v) => String(v).trim()).filter(Boolean)));
+}
+
+function sameValues(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function sameQueueMembers(value: unknown, selected: string[]): boolean {
+  if (!Array.isArray(value)) return selected.length === 0;
+  const before = new Set(value.map((v) => String(v)));
+  return before.size === selected.length && selected.every((v) => before.has(v));
+}
+
 async function doSave(): Promise<void> {
   if (!bridge || busy) return;
-  const edits: { key: string; value: unknown }[] = [];
+  const edits: SettingsEdit[] = [];
   for (const s of Array.from(document.querySelectorAll<HTMLSelectElement>('#aBody select[data-k]'))) {
     const key = s.dataset.k || '';
     if (!key) continue;
+    const base = planBase(key);
     if (s.dataset.multi) {
       const values = Array.from(s.selectedOptions).map((o) => o.value);
+      const changed = key === 'ark.defaultStage'
+        ? !sameValues(stageValues(base), values)
+        : !sameQueueMembers(base, values);
+      if (!changed) continue;
       if (key === 'ark.defaultStage' && !values.length) {
         logLine('WARN', 'ark.defaultStage 至少留一关，整次保存已取消');
         return;
       }
-      edits.push({ key, value: key === 'ark.defaultStage' ? values.join(',') : values });
+      edits.push({ key, value: key === 'ark.defaultStage' ? values.join(',') : values, base });
     } else if (key === 'ark.farmMaxTimesPerRound') {
       const n = Number(s.value);
       const before = data?.maa?.plan.farmMaxTimesPerRound;
       // 旧 0 或越界现值只在用户实际改动时才校验；原样保存不得顺带覆盖异常旧值。
       if (n !== before) {
         if (!Number.isSafeInteger(n) || n < 1 || n > 30) { logLine('WARN', key + ' 合法范围是 1~30，整次保存已取消'); return; }
-        edits.push({ key, value: n });
+        edits.push({ key, value: n, base: before ?? null });
       }
-    } else {
-      edits.push({ key, value: s.value });
+    } else if (s.value !== String(base)) {
+      edits.push({ key, value: s.value, base });
     }
   }
   document.querySelectorAll<HTMLElement>('#aBody [data-tog]').forEach((t) => {
     const key = t.dataset.tog || '';
-    if (key) edits.push({ key, value: t.dataset.v === '1' });
+    const base = planBase(key);
+    const value = t.dataset.v === '1';
+    if (key && value !== base) edits.push({ key, value, base });
   });
   if (!edits.length) { logLine('WARN', '没有可提交的项'); return; }
   setBusy(true, '写 settings.json（先备份 → 行内替换 → 回读校验）…');
@@ -410,6 +445,9 @@ export function openAssist(b: Bridge, tab: Tab = 'maa'): void {
   busy = false;
   openModal('助手 · MAA / M9A', shellHtml());
   $('#modal').classList.add('assist');
+  // 先起 reload（同步段就会置 busy=true），再 render → 首帧显示「正在读取…」而不是
+  // 把 data 尚为 null 误画成「读不出（assist_state 没回数据）」。
+  void reload();
   render();
   if (!wired) {
     wired = true;
@@ -433,5 +471,4 @@ export function openAssist(b: Bridge, tab: Tab = 'maa'): void {
       if (act) { void doAct(act); }
     });
   }
-  void reload();
 }

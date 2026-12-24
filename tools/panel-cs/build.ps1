@@ -59,6 +59,35 @@ $args = @(
     '/reference:System.Web.Extensions.dll'
 )
 if (Test-Path -LiteralPath $icon) { $args += "/resource:$icon,gdpanel.icon.png" }
+
+# ---------- WebView2 SDK(HUD 宿主，2026-11-09 决议⑬) ----------
+# SDK 缓存进 vendor/(已 gitignore)；首编自动从 nuget.org 下 nupkg 解包。
+# csc /reference 只引用不拷贝：两枚管理 dll + 原生 WebView2Loader.dll 必须落到 exe 旁。
+$wvVer = '1.0.2792.45'
+$vendor = Join-Path $here ('vendor\webview2\' + $wvVer)
+$wvCore = Join-Path $vendor 'lib\net462\Microsoft.Web.WebView2.Core.dll'
+$wvForms = Join-Path $vendor 'lib\net462\Microsoft.Web.WebView2.WinForms.dll'
+if (-not (Test-Path -LiteralPath $wvCore)) {
+    if (-not (Test-Path -LiteralPath $vendor)) { New-Item -ItemType Directory -Path $vendor -Force | Out-Null }
+    $wvPkg = Join-Path $vendor 'pkg.zip'
+    if (-not (Test-Path -LiteralPath $wvPkg)) {
+        if ($Quiet) { exit 4 }   # 自动编译场合：SDK 不在且要联网下载，安静让路
+        Write-Host ('WebView2 SDK ' + $wvVer + ' 不在，从 nuget.org 下载 ...')
+        Invoke-WebRequest -Uri ('https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/' + $wvVer) -OutFile $wvPkg -UseBasicParsing
+    }
+    Expand-Archive -LiteralPath $wvPkg -DestinationPath $vendor -Force
+}
+if (-not (Test-Path -LiteralPath $wvCore)) { throw ('WebView2 SDK 解包后仍缺：' + $wvCore) }
+if (-not (Test-Path -LiteralPath $wvForms)) { throw ('WebView2 SDK 解包后仍缺：' + $wvForms) }
+$args += ('/reference:' + $wvCore)
+$args += ('/reference:' + $wvForms)
+Copy-Item -LiteralPath $wvCore -Destination $here -Force
+Copy-Item -LiteralPath $wvForms -Destination $here -Force
+$wvArch = 'x86'; if ([Environment]::Is64BitOperatingSystem) { $wvArch = 'x64' }
+$wvLoader = Join-Path $vendor ('runtimes\win-' + $wvArch + '\native\WebView2Loader.dll')
+if (-not (Test-Path -LiteralPath $wvLoader)) { throw ('缺 WebView2Loader.dll：' + $wvLoader) }
+Copy-Item -LiteralPath $wvLoader -Destination $here -Force
+
 $args += $cs
 
 if (-not $Quiet) { Write-Host ('csc: ' + $csc) }

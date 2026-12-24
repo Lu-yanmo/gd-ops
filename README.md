@@ -107,6 +107,27 @@ pwsh -File install-task.ps1
   logs\ state\ backups\  运行时生成（不入仓）
 ```
 
+## 4.1 GD-OPS 指挥台（`tools\gdops\`，Tauri 跨平台桌面壳）
+
+`panel.cmd` 的 C# 主控台之外，另有一套 Tauri + Vite/TS + Rust 的 `gdops.exe` 指挥台（`tools\gdops\` 整目录已在本仓；依赖与构建产物不入仓）。
+它的读数全部走内核 `panel-cs.exe` 的 verb（状态真身 = `emit-panel-summary` 协议 v2），动作走 `daily-clear.ps1` / `run-via-task.ps1`。
+
+**新克隆三步**（只第一次需要 Node.js/npm、Rust 工具链，以及系统 `csc.exe` / WebView2 运行时）：
+
+```powershell
+# ① 内核 CLI 编一次
+pwsh -File tools\panel-cs\build.ps1
+# ② 前端依赖 + 类型检查/构建
+cd tools\gdops; npm install; npm run build
+# ③ Rust 壳 release 构建（必须带 custom-protocol，否则会去连 localhost:5173）
+cd src-tauri; cargo build --release --features custom-protocol
+```
+
+也可一步：`pwsh -File tools\gdops\build.ps1`（缺 `panel-cs.exe` 会先编它；改了 `.cs` 用 `-ForcePanel`）。
+产物 `tools\gdops\src-tauri\target\release\gdops.exe` 内嵌前端 dist。**启动**：把它放进仓库里直接运行，或设 `GDOPS_ROOT=<仓库根>`。
+找不到 `panel-cs.exe` 时日志会明说「内核 summary 读不出：缺少内核 CLI：…（先跑 tools\panel-cs\build.ps1）」。
+验收钩子（环境变量）：`GDOPS_AUTODRY=1` / `GDOPS_AUTOASSIST=1` / `GDOPS_AUTOSEL=<游戏 id>` / `GDOPS_AUTODRAWER=settings|maa|m9a`。
+
 ## 5. 许可、免责与隐私
 
 - 本仓只有原创的脚本与源码（PowerShell / C# / Rust / 少量 Python），不含 MAA、M9A、MuMu、游戏客户端或任何游戏素材。

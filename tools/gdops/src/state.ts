@@ -150,7 +150,7 @@ export function applySummary(m: SummaryModel): void {
 
   for (const k of Object.keys(shop)) delete shop[k];
   for (const g of m.games) shop[g.id] = gateState(m, g.id, '商店领空：已标记');
-  ack1999 = gateState(m, 'r1999', '活动确认：已确认');
+  ack1999 = m.games.some((g) => gateState(m, g.id, '活动确认：已确认'));
 
   // 只在协议面真的变了才重画：8 秒轮询不该把面板刷得一直闪。
   const sig = JSON.stringify([m.games, m.time, m.last, m.gates, m.flags]);

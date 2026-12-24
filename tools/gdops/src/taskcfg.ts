@@ -656,7 +656,10 @@ function listBox(vals: string[], opts: [string, string][], enc: Enc, attrs: stri
       '</select></div>'
     : '';
   if (!vals.length && !add) return '<div class="drRo">（空）</div>';
-  return '<div class="drList"' + attrs + ' data-enc="' + esc(enc) + '">' + rows + add + '</div>';
+  // 基准是“本次渲染出来的下拉形态”，不是磁盘原值：旧分隔符/重复项未编辑时不得被顺手规范化。
+  const normalized = Array.from(new Set(vals));
+  const initial = enc === 'arr' ? JSON.stringify(normalized) : normalized.join(enc);
+  return '<div class="drList"' + attrs + ' data-enc="' + esc(enc) + '" data-initial="' + esc(initial) + '">' + rows + add + '</div>';
 }
 
 function listHtml(task: MaaTask, f: F, cat?: MaaCatalogs): string {
@@ -750,6 +753,10 @@ function bfPriorityHtml(task: MaaTask): string {
 
 function inputHtml(task: MaaTask, f: F, cat?: MaaCatalogs): string {
   const v = task.cfg[f.k];
+  if (f.k === 'Filename' && v === '__CONFIGURED__') {
+    return '<div class="drCtl"><div class="drRo">已配置（自定义路径）</div></div>' +
+      '<i class="drHint">自定义路径不在页面展示，也不能在面板清空；请在 MAA 内修改</i>';
+  }
   if (isRo(task, f)) {
     const badge = task.type === 'Fight' && KERNEL_FIGHT.has(f.k) ? '<b class="drK">每轮覆盖</b>' : '';
     const shown = f.k === 'BlackFlowCultivationTarget' && typeof v === 'string'
@@ -930,7 +937,10 @@ export function openMaaTaskDrawer(task: MaaTask, maa: MaaState, bridge: Bridge, 
       const k = box.dataset.list || '';
       const enc = (box.dataset.enc as Enc) || 'arr';
       const vals = Array.from(box.querySelectorAll<HTMLSelectElement>('select[data-lv]')).map((s) => s.value).filter((v) => v !== '');
-      next[k] = enc === 'arr' ? Array.from(new Set(vals)) : Array.from(new Set(vals)).join(enc);
+      const now = Array.from(new Set(vals));
+      const rendered = enc === 'arr' ? JSON.stringify(now) : now.join(enc);
+      if (rendered === box.dataset.initial) continue;
+      next[k] = enc === 'arr' ? now : rendered;
     }
     const starting = h.body.querySelector<HTMLElement>('[data-special="StartingOpers"]');
     if (starting?.dataset.dirty === '1' && starting.querySelector('[data-so-name]')) {
@@ -1119,7 +1129,7 @@ export function openMaaTaskDrawer(task: MaaTask, maa: MaaState, bridge: Bridge, 
   });
 }
 
-interface Edit { key: string; value: unknown }
+interface Edit { key: string; value: unknown; base: unknown }
 
 async function save(
   h: DrawerHandle,
@@ -1159,7 +1169,7 @@ async function save(
       value = n;
     } else value = el.value;
     // 未变化的计划项不提交；异常旧值也不能借保存别的项被覆盖。
-    if (JSON.stringify(value) !== JSON.stringify(before)) edits.push({ key, value });
+    if (JSON.stringify(value) !== JSON.stringify(before)) edits.push({ key, value, base: before });
   }
 
   // 计划源里的多项（默认关卡）：settings 存逗号串，按 DOM 顺序拼回去；空值拒写。
@@ -1169,12 +1179,19 @@ async function save(
     const vals = Array.from(box.querySelectorAll<HTMLSelectElement>('select[data-lv]'))
       .map((s) => s.value).filter((v) => v !== '');
     const now = Array.from(new Set(vals)).join(enc);
-    if (!now) { say(false, key + '：至少留一关'); return; }
     const orig = splitVals(box.dataset.orig || '', enc).join(enc);
-    if (now !== orig) edits.push({ key, value: now });
+    if (now === orig) continue;
+    if (!now) { say(false, key + '：至少留一关'); return; }
+    edits.push({ key, value: now, base: planValue(maa, key) });
   }
 
   const patch: Cfg = {};
+  const base: Cfg = {};
+  const putPatch = (key: string, value: unknown): void => {
+    if (JSON.stringify(value) === JSON.stringify(task.cfg[key])) return;
+    patch[key] = value;
+    base[key] = task.cfg[key];
+  };
   const saveFields = new Map<string, F>();
   for (const group of schema(task.type)) for (const field of group.fields) saveFields.set(field.k, field);
   for (const el of Array.from(h.body.querySelectorAll<HTMLSelectElement>('[data-fk]'))) {
@@ -1196,7 +1213,7 @@ async function save(
       val = el.value;
     }
     el.classList.remove('bad');
-    if (JSON.stringify(val) !== JSON.stringify(task.cfg[k])) patch[k] = val;
+    putPatch(k, val);
   }
 
   // 多项列表：值行按 DOM 顺序收，空/重复丢掉；落盘形态按 data-enc（数组 / 分号串 / 逗号串）。
@@ -1208,12 +1225,17 @@ async function save(
     const vals = Array.from(box.querySelectorAll<HTMLSelectElement>('select[data-lv]'))
       .map((s) => s.value).filter((v) => v !== '');
     const now = Array.from(new Set(vals));
+    const rendered = enc === 'arr' ? JSON.stringify(now) : now.join(enc);
+    if (rendered === box.dataset.initial) continue;
     if (enc === 'arr') {
       const before = Array.isArray(task.cfg[k]) ? splitVals(task.cfg[k], enc) : [];
-      if (JSON.stringify(now) !== JSON.stringify(before)) patch[k] = now;
+      if (JSON.stringify(now) !== JSON.stringify(before)) putPatch(k, now);
     } else {
       const before = typeof task.cfg[k] === 'string' ? String(task.cfg[k]) : splitVals(task.cfg[k], enc).join(enc);
-      if (now.join(enc) !== before) patch[k] = now.join(enc);
+      if (rendered !== before) {
+        // schema 规定分号/逗号串，但旧配置可能已是数组；编辑时保留原 JSON 类型，避免后端拒写。
+        putPatch(k, Array.isArray(task.cfg[k]) ? now : rendered);
+      }
     }
   }
 
@@ -1239,7 +1261,7 @@ async function save(
       if (items.some((x) => x.Name === name)) { say(false, 'StartingOpers：同一位干员只能选一次'); return; }
       items.push({ Name: name, ...(support === '' ? {} : { UseSupport: support === '1' }) });
     }
-    if (JSON.stringify(items) !== JSON.stringify(validStartingOpers(task.cfg.StartingOpers))) patch.StartingOpers = items;
+    if (JSON.stringify(items) !== JSON.stringify(validStartingOpers(task.cfg.StartingOpers))) putPatch('StartingOpers', items);
   }
 
   const rewards = h.body.querySelector<HTMLElement>('[data-bf-rewards]');
@@ -1250,7 +1272,7 @@ async function save(
       return;
     } else {
       const value = selected.length ? selected.join(', ') : 'None';
-      if (value !== task.cfg.BlackFlowStartRewards) patch.BlackFlowStartRewards = value;
+      if (value !== task.cfg.BlackFlowStartRewards) putPatch('BlackFlowStartRewards', value);
     }
   }
 
@@ -1261,7 +1283,7 @@ async function save(
       say(false, '开局奖励优先级必须十二项各一次');
       return;
     } else if (JSON.stringify(values) !== JSON.stringify(task.cfg.BlackFlowStartRewardPriority)) {
-      patch.BlackFlowStartRewardPriority = values;
+      putPatch('BlackFlowStartRewardPriority', values);
     }
   }
 
@@ -1284,7 +1306,7 @@ async function save(
       else next.IsEnabled = false;
       rooms[index] = next;
     }
-    if (rooms && JSON.stringify(rooms) !== JSON.stringify(old)) patch.RoomList = rooms;
+    if (rooms && JSON.stringify(rooms) !== JSON.stringify(old)) putPatch('RoomList', rooms);
   }
 
   if (!edits.length && !Object.keys(patch).length) { say(true, '跟原来一样，没有写盘'); return; }
@@ -1299,7 +1321,7 @@ async function save(
     else errs.push('计划源：' + (r.error || '失败'));
   }
   if (Object.keys(patch).length) {
-    const r = await bridge.assistMaaSaveTask(task.idx, task.type, task.name, patch)
+    const r = await bridge.assistMaaSaveTask(task.idx, task.type, task.name, patch, base)
       .catch((e) => ({ ok: false, error: String(e) }) as { ok: boolean; error?: string; note?: string });
     if (r.ok) {
       S.pushLog('OK', task.name + ' 参数已写 MAA 配置（' + Object.keys(patch).join(' / ') + '）' + (r.note ? ' · ' + r.note : ''));
@@ -1337,6 +1359,7 @@ interface M9aOptionEdit {
   path: string[];
   selected_case?: string;
   selected_cases?: string[];
+  base: M9aOptionNode | null;
 }
 
 function cloneNodes(nodes?: M9aOptionNode[]): M9aOptionNode[] {
@@ -1361,6 +1384,10 @@ export function m9aQueueIdentity(task: Pick<M9aQueueTask, 'name' | 'entry'>): st
 
 function m9aQueueSource(inst: M9aInst): string {
   return JSON.stringify(inst.currentTasks ?? inst.allTasks ?? inst.tasks ?? []);
+}
+
+function m9aQueueBase(inst: M9aInst): string[] {
+  return JSON.parse(m9aQueueSource(inst)) as string[];
 }
 
 function m9aInitialQueue(inst: M9aInst): M9aQueueTask[] {
@@ -1454,7 +1481,11 @@ export async function saveM9aQueueDraft(inst: M9aInst, bridge: Bridge): Promise<
     if (currentTasks.some((key) => !parseM9aHistory(key))) {
       return { ok: false, error: '队列里有无法识别的旧任务格式，请先移除该项再保存' };
     }
-    const r = await bridge.assistM9aSaveInstance(inst.id, inst.name, { name: inst.name, currentTasks });
+    const r = await bridge.assistM9aSaveInstance(inst.id, inst.name, {
+      name: inst.name,
+      currentTasks,
+      base: { currentTasks: m9aQueueBase(inst) },
+    });
     if (r.ok) m9aQueueCommit(inst, currentTasks);
     return r;
   } finally {
@@ -1617,11 +1648,11 @@ function collectM9aEdits(
     const old = m9aNode(base, def.name);
     if (def.type === 'switch' || def.type === 'select') {
       const now = m9aOne(def, node);
-      if (now && now !== m9aOne(def, old)) out.push({ source, task, path, selected_case: now });
+      if (now && now !== m9aOne(def, old)) out.push({ source, task, path, selected_case: now, base: old ? cloneNodes([old])[0] : null });
     } else if (def.type === 'checkbox') {
       const now = m9aMany(def, node).slice().sort();
       const before = m9aMany(def, old).slice().sort();
-      if (JSON.stringify(now) !== JSON.stringify(before)) out.push({ source, task, path, selected_cases: now });
+      if (JSON.stringify(now) !== JSON.stringify(before)) out.push({ source, task, path, selected_cases: now, base: old ? cloneNodes([old])[0] : null });
     }
     const children = m9aChildren(def, node);
     const childDefs = allDefs.filter((d) => children.includes(d.name) && !path.includes(d.name));
@@ -1817,14 +1848,20 @@ export function openM9aDrawer(inst: M9aInst, isCur: boolean, bridge: Bridge, aft
     if (busy) return;
     if (!compatible()) { S.pushLog('ERROR', inst.name + ' 保存被拦：资源与控制器不兼容'); return; }
     const patch: Record<string, unknown> = { name: inst.name };
-    if (resource !== (inst.resource || '')) patch.resource = resource;
-    if (controller !== (inst.controller || '')) patch.controller = controller;
-    if (preset !== (inst.preset || '')) patch.preset = preset;
+    const basePatch: Record<string, unknown> = {};
+    if (resource !== (inst.resource || '')) { patch.resource = resource; basePatch.resource = inst.resource || ''; }
+    if (controller !== (inst.controller || '')) {
+      patch.controller = controller;
+      basePatch.controller = inst.controller || '';
+      basePatch.CurrentController = inst.currentController ?? null;
+    }
+    if (preset !== (inst.preset || '')) { patch.preset = preset; basePatch.preset = inst.preset || ''; }
     const queue = queueNow();
     const keys = queue.map((t) => t.key);
     if (m9aQueueIsDirty(inst)) {
       if (keys.some((k) => !parseM9aHistory(k))) { S.pushLog('ERROR', inst.name + ' 保存被拦：队列里有无法识别的旧任务格式'); return; }
       patch.currentTasks = keys;
+      basePatch.currentTasks = m9aQueueBase(inst);
     }
     const optionEdits: M9aOptionEdit[] = [];
     const seenTasks = new Set<string>();
@@ -1837,7 +1874,14 @@ export function openM9aDrawer(inst: M9aInst, isCur: boolean, bridge: Bridge, aft
     collectM9aEdits(cat.resourceOptions[resource] || [], nodesForScoped('resource', resource), baseScopedNodes.resource.get(resource) || [], 'resource', undefined, optionEdits);
     collectM9aEdits(cat.controllerOptions[controller] || [], nodesForScoped('controller', controller), baseScopedNodes.controller.get(controller) || [], 'controller', undefined, optionEdits);
     collectM9aEdits(cat.globalOptions, globalNodes, inst.globalOptions || [], 'global', undefined, optionEdits);
+    if (optionEdits.some((edit) => edit.source === 'task')) basePatch.currentTasks = m9aQueueBase(inst);
+    if (optionEdits.some((edit) => edit.source === 'resource')) basePatch.resource = inst.resource || '';
+    if (optionEdits.some((edit) => edit.source === 'controller')) {
+      basePatch.controller = inst.controller || '';
+      basePatch.CurrentController = inst.currentController ?? null;
+    }
     if (optionEdits.length) patch.optionEdits = optionEdits;
+    if (Object.keys(basePatch).length) patch.base = basePatch;
     if (Object.keys(patch).length === 1) { S.pushLog('OK', inst.name + ' 跟文件里一致，没有写盘'); return; }
     if (!m9aQueueSaveBegin(inst)) { S.pushLog('ERROR', inst.name + ' 正在保存，请等上一笔完成'); return; }
     busy = true; render();

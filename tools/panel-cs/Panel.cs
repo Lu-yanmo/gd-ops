@@ -358,6 +358,7 @@ namespace GdPanel
                 Environment.Exit(GdCli.Run(argv[0], tail));
             }
             bool selftest = false, headless = false, dump = false, exptest = false, exttest = false, whytest = false, consoletest = false;
+            bool hud = false;
             bool coretest = false, echotest = false, dectest = false, statetest = false, proctest = false, visiontest = false, orchtest = false, svtest = false, looptest = false, agenttest = false, livetest = false, roundtest = false;
             foreach (string a in argv)
             {
@@ -382,6 +383,7 @@ namespace GdPanel
                 if (l == "--livetest") livetest = true;
                 if (l == "--roundtest") roundtest = true;
                 if (l == "--no-beat") PanelForm.AutoBeatDefault = false;
+                if (l == "--hud") hud = true;
             }
             // Core/契约自检同理走无头早退：它们只喂临时树，不需要(也不该)把面板整副构造起来。
             if (coretest) Environment.Exit(GdCliSelfTest.CoreTest());
@@ -398,6 +400,8 @@ namespace GdPanel
             if (roundtest) Environment.Exit(RoundSelfTest.RoundTest());
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            // --hud：直开指挥台(WebView2 宿主)，不构造主面板读数面
+            if (hud) { Application.Run(new HudForm()); Console.WriteLine("HUD 已关闭。定时任务不受影响，到点照样自己跑。"); return; }
             PanelForm f = new PanelForm(headless);
             if (exptest) Environment.Exit(f.ExpTest());
             if (exttest) Environment.Exit(f.ExtTest());

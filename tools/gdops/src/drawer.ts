@@ -68,7 +68,8 @@ export function openDrawer(title: string, sub: string, bodyHtml: string, footHtm
   // 点外面自动收回；齿轮与设置入口除外——同一入口再点由调用侧判「收」，另一个入口则换开。
   const onDoc = (e: MouseEvent) => {
     const t = e.target as Node | null;
-    if (!t || pane.contains(t)) return;
+    // 删除行会先摘掉事件目标；contains 随后为假，会把内部点击误判成外部点击。
+    if (!t || e.composedPath().includes(pane)) return;
     if (t instanceof Element && t.closest('[data-g],[data-drawer-toggle]')) return;
     close();
   };

@@ -343,6 +343,13 @@ namespace GdPanel
                 navDots[id] = dot;
                 y += 40;
             }
+            // 指挥台 HUD(决议⑬)：独立 WebView2 窗，不是读数页 —— 不进 navBtns/SelectPage 体系，
+            // 单例再点只激活。Tag=nav 跟黑白主题自动走，新青色面在 HUD 窗里，主面板规矩不动。
+            Button hudB = MakeButton(rail, "指挥台 HUD", 12, y, RailW - 24, 34, "nav");
+            hudB.TextAlign = ContentAlignment.MiddleLeft;
+            hudB.Padding = new Padding(12, 0, 26, 0);
+            hudB.Click += delegate { OpenHud(); };
+            y += 40;
             Label hint = MakeLabel(rail, "导航只是换个角度看同一批读数", 21, y + 10, RailW - 30, 17, null, SmallFont(), false);
             themeTag(hint, "navsub");
         }

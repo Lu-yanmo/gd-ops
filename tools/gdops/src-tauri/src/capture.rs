@@ -247,16 +247,57 @@ fn wait_capture(rx: mpsc::Receiver<Result<Value, String>>, timeout: Duration) ->
 fn capture_window(_process: &str) -> Result<Value, String> { failure("unsupported", "当前平台没有端游窗口捕获通道") }
 
 fn capture_adb(target: &CaptureTarget) -> Result<Value, String> {
-    // exec-out 直接传二进制 PNG：不再写设备临时文件，也不再 pull/rm 三次往返。
-    let result = match run_adb_screenshot(&target.adb, &["-s", &target.serial, "exec-out", "screencap", "-p"], 8) {
-        Ok((0, bytes, _)) => decode_png_bytes(&bytes),
+    // 优先让设备端输出原生 RGBA（screencap 不带 -p，免掉设备端 PNG 压缩这一大段耗时）；
+    // 若输出不是可识别的 raw 头（有些实现/老系统只会回 PNG），再回退到 -p 的 PNG 路径。
+    // 两种都是 exec-out 直接传二进制：不写设备临时文件，不 pull/rm 三次往返。
+    let result = match run_adb_screenshot(&target.adb, &["-s", &target.serial, "exec-out", "screencap"], 8) {
+        Ok((0, bytes, _)) => decode_screencap_bytes(&bytes),
         Ok((code, _, err)) => Err(adb_error(&target.serial, format!("ADB 截图失败（exit {code}）：{}", tail(&err)))),
         Err(e) => Err(adb_error(&target.serial, e)),
+    };
+    let result = match result {
+        Ok(v) => Ok(v),
+        Err(e) if e.starts_with("__PNG_FALLBACK__") => {
+            // 回退：老路径（PNG）
+            match run_adb_screenshot(&target.adb, &["-s", &target.serial, "exec-out", "screencap", "-p"], 8) {
+                Ok((0, bytes, _)) => decode_png_bytes(&bytes),
+                Ok((code, _, err)) => Err(adb_error(&target.serial, format!("ADB 截图失败（exit {code}）：{}", tail(&err)))),
+                Err(e) => Err(adb_error(&target.serial, e)),
+            }
+        }
+        Err(e) => Err(e),
     };
     match result {
         Ok(v) => Ok(v),
         Err(e) => failure("offline", e),
     }
+}
+
+// `screencap`（不带 -p）的 raw 输出：三枚 host 端序 u32（width / height / format）+ 4 字节像素（BGRA order 取决于 format）。
+// 格式认不出、头部大小对不上、或输出以 PNG 签名开头 → Err("__PNG_FALLBACK__…") 让 capture_adb 走 -p。
+// format（PixelFormat）1=RGBA_8888（内存里是 R,G,B,A）、5=BGRA_8888、2=RGBX_8888（按 RGBA 处理，alpha 忽略）。
+fn decode_screencap_bytes(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.is_empty() { return Err("设备没有返回画面数据".to_string()); }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png_bytes(bytes);     // 有些设备无 -p 也回 PNG：直接走 PNG 路
+    }
+    if bytes.len() < 16 { return Err("__PNG_FALLBACK__设备画面数据过短".to_string()); }
+    let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let f = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if w == 0 || h == 0 || w > 7680 || h > 4320 || (w as u64) * (h as u64) > 16_777_216 {
+        return Err("__PNG_FALLBACK__".to_string());
+    }
+    let (color, stride) = match f {
+        1 | 2 => (ColorType::Rgba, 4usize),
+        5 => (ColorType::Bgra, 4usize),
+        _ => return Err("__PNG_FALLBACK__".to_string()),
+    };
+    let pixels = &bytes[12..];
+    let need = (w as usize) * (h as usize) * stride;
+    if pixels.len() < need { return Err("__PNG_FALLBACK__设备画面像素长度不符".to_string()); }
+    let preview = encode_preview(&pixels[..need], w, h, color)?;
+    Ok(ready(preview, "adb"))
 }
 
 #[cfg(target_os = "windows")]
@@ -508,6 +549,38 @@ mod tests {
         assert!(decode_png_bytes(&rgb_png).is_ok(), "无透明通道的 PNG 也必须规范化为 RGBA");
         assert!(decode_png_bytes(b"not a png").is_err());
         assert!(decode_png_bytes(&[]).is_err());
+    }
+    #[test]
+    fn screencap_raw_decodes_and_png_falls_back() {
+        // raw: width/height/format 小端 + RGBA 像素（format=1）
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&[20, 40, 60, 255, 20, 40, 60, 255]);
+        let v = decode_screencap_bytes(&raw).unwrap();
+        assert_eq!(v["source"], "adb");
+        assert_eq!((v["width"].as_u64().unwrap(), v["height"].as_u64().unwrap()), (2, 1));
+        assert!(v["image"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+        // BGRA format=5 必须按 B,G,R,A 解释，亮度和 RGBA 相同
+        let mut bgra = Vec::new();
+        bgra.extend_from_slice(&2u32.to_le_bytes());
+        bgra.extend_from_slice(&1u32.to_le_bytes());
+        bgra.extend_from_slice(&5u32.to_le_bytes());
+        bgra.extend_from_slice(&[60, 40, 20, 255, 60, 40, 20, 255]);
+        let vb = decode_screencap_bytes(&bgra).unwrap();
+        assert_eq!(vb["meanLuma"], v["meanLuma"], "BGRA 必须按 B,G,R,A 解释");
+        // 认不出的 format → 回退信号，让 capture_adb 走 -p
+        let bad = decode_screencap_bytes(&[1, 0, 0, 0, 1, 0, 0, 0, 99, 0, 0, 0, 1, 2, 3, 4]).unwrap_err();
+        assert!(bad.starts_with("__PNG_FALLBACK__"), "{bad}");
+        // 埋在 PNG 签名里的数据直接走 PNG 解码器
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 1, 1);
+            enc.set_color(png::ColorType::Rgba); enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[20u8; 4]).unwrap();
+        }
+        assert!(decode_screencap_bytes(&png).is_ok());
     }
     #[test]
     fn failure_never_returns_image_or_path() {

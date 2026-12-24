@@ -66,6 +66,8 @@ macro_rules! blocking_cmd {
 }
 
 blocking_cmd!(panel_summary, control::summary);
+blocking_cmd!(audit_evidence, control::audit_evidence);
+blocking_cmd!(pack_diagnostics, control::pack_diagnostics);
 
 #[tauri::command]
 async fn live_capture(game: String) -> Result<serde_json::Value, String> {
@@ -105,6 +107,7 @@ async fn vision_ask_live(game: Option<String>) -> Result<serde_json::Value, Stri
 }
 
 blocking_cmd!(assist_state, assist::state);
+blocking_cmd!(assist_full_settings, assist::full_settings);
 blocking_cmd!(assist_maa_close, assist::maa_close);
 blocking_cmd!(assist_ark_start, assist::ark_start);
 blocking_cmd!(assist_m9a_stop, assist::m9a_stop);
@@ -158,8 +161,9 @@ async fn assist_maa_save_task(
     task_type: String,
     name: String,
     patch: serde_json::Value,
+    base: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || assist::maa_save_task(idx, task_type, name, patch))
+    tauri::async_runtime::spawn_blocking(move || assist::maa_save_task(idx, task_type, name, patch, base))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -175,12 +179,15 @@ pub fn run() {
             chain_run,
             chain_stop,
             panel_summary,
+            audit_evidence,
+            pack_diagnostics,
             start_round,
             stop_round,
             mark_flag,
             reschedule,
             vision_ask_live,
             assist_state,
+            assist_full_settings,
             assist_save_plan,
             assist_m9a_switch,
             assist_m9a_save_instance,

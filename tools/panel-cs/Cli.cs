@@ -247,6 +247,10 @@ namespace GdPanel
                 //   compare-version-gap ← Test-GdM9AVersionGap：纯比较。两枚都不碰 curl／robocopy 那些现场段(那三枚按表账照旧不许动)。
                 else if (verb == "read-m9a-install") r = Decide(a, Chain.ReadM9AInstall);
                 else if (verb == "compare-version-gap") r = Decide(a, Chain.CompareVersionGap);
+                // ---- 阶段三（决策读）：read-1999-audit 读 state\1999-progress-audit 最新结果文件，只读不写 ----
+                else if (verb == "read-1999-audit") r = Decide(a, AuditData.Read1999Audit);
+                // ---- 收尾（诊断）：pack-diagnostics 打临时目录预览 zip（搬自 Panel.Console.cs 的 PackDiag 一档，不带体检） ----
+                else if (verb == "pack-diagnostics") r = Decide(a, DiagPack.Pack);
                 else throw new GdUsageException("未知子命令：" + verb + "(现有：" + GdCliVerbs.Roster() + "；后续批次见 docs\\ps-migration-batch0.md 与 docs\\ps-migration-live-caliber.md)");
             }
             catch (GdUsageException ex)

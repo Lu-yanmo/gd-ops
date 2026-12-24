@@ -17,7 +17,7 @@ function renderGames(): void {
     const empty = document.createElement('div');
     empty.className = 'gcard';
     empty.innerHTML = '<div class="r1"><span class="dot idle"></span><span class="nm">没有注册的插件路</span><span class="code">PLUGINS 0</span><span class="st">idle</span></div>' +
-      '<div class="r2"><span class="plan">lib/*-module.ps1 一个都没有：装上 ark / r1999 插件包后这边自动长卡</span></div>' +
+      '<div class="r2"><span class="plan">lib/*-module.ps1 一个都没有：装上插件包（注册表出现 GAME| 行）后这边自动长卡</span></div>' +
       '<div class="r3"><span class="inc">下轮包含</span><button class="btn mini run" disabled>只跑这一路</button></div>';
     el.appendChild(empty);
     return;
@@ -168,8 +168,10 @@ function renderDecsLive(): void {
   if (!ids.length) { emptyDec('没有注册的插件路：装插件后才有关可确认'); return; }
 
   // 主线确认：旗标取入口声明（单插件树 Ack；合并树 -Ack1999 兜底，见 summary.ts）。
+  // 哪一路的主线：优先看带「活动确认」门的注册路（不写死 r1999），否则第一路。
   const ackFlag = ackFlagFor(m);
-  const ackGame = ids.includes('r1999') ? 'r1999' : ids[0];
+  const ackGate = m.gates.find((g) => ids.includes(g.game) && /活动确认/.test(g.text));
+  const ackGame = ackGate ? ackGate.game : (ids[0] || '');
   if (ackFlag && !S.ack1999) {
     decCard(ackGame + ' 主线未确认 · event-pending',
       '确认后写 -' + ackFlag + '；干跑只落门、不点火。',
@@ -269,6 +271,10 @@ async function loadRuntimeFlags(): Promise<boolean> {
   return false;
 }
 
+export async function refreshRuntimeFlags(): Promise<void> {
+  await loadRuntimeFlags();
+}
+
 async function saveRuntimeFlag(key: string): Promise<void> {
   if (runtimeBusy || runtimeLoading) return;
   const old = runtimeFlags[key];
@@ -277,7 +283,7 @@ async function saveRuntimeFlag(key: string): Promise<void> {
   renderSws();
   try {
     const path = key === 'notify.toast' ? key : 'runtime.' + key;
-    const r = await bridge.assistSavePlan([{ key: path, value: !old }]);
+    const r = await bridge.assistSavePlan([{ key: path, value: !old, base: old }]);
     const label = S.SW.find((s) => s.key === key)?.label || key;
     if (!r.ok) {
       S.pushLog('ERROR', '开关保存失败：' + key + ' · ' + (r.error || r.note || '未知错误'));

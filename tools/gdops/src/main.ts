@@ -8,7 +8,7 @@ import '@fontsource/chakra-petch/latin-600.css';
 import '@fontsource/chakra-petch/latin-700.css';
 import '@fontsource-variable/kode-mono';
 import '@fontsource-variable/martian-mono';
-import { $, dstr, esc, sanitize } from './util';
+import { $, dstr, esc } from './util';
 import { createBridge } from './bridge';
 import * as S from './state';
 import { initRender, renderAll, tickClock } from './render';
@@ -17,8 +17,9 @@ import { startLive, kick } from './live';
 import { initPreview } from './preview';
 import { chain, startDry, stopChain, syncChainButtons } from './chain';
 import { openAssist } from './assist';
+import { openFullSettings } from './settings';
+import { drawerOpen } from './drawer';
 import { initQueue, autoOpenDrawer } from './queue';
-import { closeDrawer, drawerKey, drawerOpen, openDrawer } from './drawer';
 
 const bridge = createBridge();
 initRender(bridge);
@@ -145,14 +146,7 @@ $('#askBtn').addEventListener('click', async () => {
 });
 $('#shotBtn').addEventListener('click', () => { void bridge.latestShot().then((h) => openModal('最新救援截图', h)); });
 function openSettingsDrawer(): void {
-  if (drawerOpen() && drawerKey() === 'settings') { closeDrawer(); return; }
-  void bridge.fullSettings().then((h) => {
-    const drawer = openDrawer('完整设置', 'SETTINGS · READ ONLY',
-      '<div class="settingsDrawer">' + sanitize(h) + '</div>',
-      '<button type="button" class="btn mini" data-close-settings="1">关闭</button>',
-      'settings', { anchor: 'right' });
-    drawer.foot.querySelector<HTMLButtonElement>('[data-close-settings]')?.addEventListener('click', () => drawer.close());
-  }).catch((e) => S.pushLog('ERROR', '完整设置读取失败：' + String(e)));
+  openFullSettings(bridge);
 }
 document.addEventListener('click', (e) => {
   const t = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-drawer-toggle="settings"]');
@@ -225,10 +219,10 @@ void bridge.appInfo().then((info) => {
     const tab = info.autotab === 'm9a' ? 'm9a' : 'maa';
     window.setTimeout(() => openAssist(bridge, tab), 1600);
   }
-  // 验收钩子（GDOPS_AUTOSEL=ark|r1999）：读完备后把「游戏路」选到这一路，只切选中、不点火；
-  // 用于两态左列卡（MAA 清单 / M9A 实例）的无点击截图核对。
+  // 验收钩子（GDOPS_AUTOSEL=<已注册的游戏 id>）：读完备后把「游戏路」选到这一路，只切选中、不点火；
+  // 用于两态左列卡（MAA 清单 / M9A 实例）的无点击截图核对。注册表里有什么 id 就认什么（不写死 ark/r1999）。
   const want = info.autosel;
-  if (bridge.mode === 'live' && (want === 'ark' || want === 'r1999')) {
+  if (bridge.mode === 'live' && want) {
     window.setTimeout(() => { if (S.GAME_IDS.includes(want)) S.setSel(want); }, 2400);
   }
   // 验收钩子（GDOPS_AUTODRAWER=1|maa|m9a|settings|maa:<TaskType>）：不点按钮，读数到位后自动拉起右侧二级框
@@ -237,7 +231,7 @@ void bridge.appInfo().then((info) => {
   const isM9a = dw === 'm9a';
   const maaType = dw.startsWith('maa:') ? dw.slice(4) : '';
   if (bridge.mode === 'live' && dw === 'settings') {
-    window.setTimeout(openSettingsDrawer, 3400);
+    window.setTimeout(() => { if (!drawerOpen()) openSettingsDrawer(); }, 3400);
   } else if (bridge.mode === 'live' && (dw === '1' || dw === 'maa' || isM9a || maaType)) {
     window.setTimeout(() => { void autoOpenDrawer(isM9a ? 'm9a' : 'maa', maaType); }, 3400);
   }

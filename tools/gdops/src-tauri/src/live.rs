@@ -1,4 +1,6 @@
-// 只读实况快照：从仓库现读版本/模块/进程/日志尾/history/活动门/监督心跳/截图。
+// 只读实况快照：从仓库现读版本/模块/日志（头+尾）/history/last-notice/截图/运行锁。
+// 状态真身（GAME/GATE/SV/TIME/LAST/方案）在核内 emit-panel-summary（协议 v2），前端统一走 S.model；
+// 这里只补实时性字段，不重复判定（进程/活动门/监督心跳/方案/审计已裁掉）。
 // 纪律：不读 config/settings.json 的值（只判在位）、不写任何文件、不起自动化。
 // 根目录反查顺序：GDOPS_ROOT → 当前 exe 上溯 → 当前工作目录上溯（认 daily-clear.ps1 + lib/common.ps1）。
 use serde_json::{json, Value};
@@ -133,18 +135,30 @@ fn count_files(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {
 
 #[cfg(target_os = "windows")]
 fn list_procs() -> Vec<String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：别闪黑框
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|l| l.split('"').nth(1).map(|x| x.trim_end_matches(".exe").to_string()))
-            .collect(),
-        Err(_) => vec![],
+    // 进程快照走 Win32 ToolHelp（CreateToolhelp32Snapshot + Process32NextW），几毫秒；
+    // 以前每次起一次 `tasklist`（实测 0.4~0.6s），`assist_state` 三次 any_running 就吃掉 1.5s，
+    // 打开助手页要等两秒半——这是「点开助手卡一段」的主因。
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return out; };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let name = name.trim_end_matches(".exe");
+            if !name.is_empty() { out.push(name.to_string()); }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() { break; }
+        }
     }
+    unsafe { let _ = CloseHandle(snap); }
+    out
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -277,20 +291,6 @@ fn split_csv(line: &str) -> Vec<String> {
     out
 }
 
-fn plans_from_head(head: &[String]) -> (Option<String>, Option<String>) {
-    let mut ark = None;
-    let mut r1999 = None;
-    for l in head {
-        if let Some(i) = l.find("方舟方案：") {
-            ark = Some(l[i + "方舟方案：".len()..].trim().to_string());
-        }
-        if let Some(i) = l.find("1999 方案：") {
-            r1999 = Some(l[i + "1999 方案：".len()..].trim().to_string());
-        }
-    }
-    (ark, r1999)
-}
-
 fn read_json(p: &Path) -> Option<Value> {
     let text = fs::read_to_string(p).ok()?;
     serde_json::from_str::<Value>(&text).ok()
@@ -360,25 +360,11 @@ pub fn collect() -> Value {
         .unwrap_or_default();
     modules.sort();
 
-    let procs_raw = list_procs();
-    let want: [(&str, &[&str]); 4] = [
-        ("MAA", &["MAA"]),
-        ("Arknights", &["Arknights"]),
-        ("m9a", &["m9a"]),
-        ("MuMuPlayer", &["MuMuPlayer", "MuMuVMMHeadless"]),
-    ];
-    let procs: Vec<Value> = want
-        .iter()
-        .map(|(label, names)| json!({ "name": label, "running": running(&procs_raw, names) }))
-        .collect();
-
     let logs_dir = root.join("logs");
     let log_path = newest_file(&logs_dir, |n| n.starts_with("run-") && n.ends_with(".log"));
     let log_count = count_files(&logs_dir, |n| n.starts_with("run-") && n.ends_with(".log"));
-    let mut plans = (None, None);
     let log = log_path.map(|p| {
         let head = read_head(&p, 16 * 1024);
-        plans = plans_from_head(&head);
         let tail = read_tail(&p, 64 * 1024);
         let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
         json!({
@@ -420,25 +406,6 @@ pub fn collect() -> Value {
         })
     });
 
-    let ark_gate = read_json(&root.join("state").join("ark-event-probe.json")).map(|v| {
-        json!({
-            "date": str_of(&v, "Date").unwrap_or_default(),
-            "stage": str_of(&v, "Stage").unwrap_or_default(),
-            "entered": v.get("Entered").and_then(|x| x.as_bool()).unwrap_or(false),
-            "evidence": str_of(&v, "Evidence").unwrap_or_default(),
-        })
-    });
-
-    let supervision = newest_file(&logs_dir, |n| n.starts_with("supervision-") && n.ends_with(".jsonl"))
-        .map(|p| {
-            let beats = read_tail(&p, 512 * 1024).len();
-            json!({
-                "file": p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
-                "ageSecs": age_secs(&p).unwrap_or(0),
-                "beats": beats,
-            })
-        });
-
     let vision = {
         let p = root.join("state").join("vision").join("calls.jsonl");
         if p.is_file() {
@@ -451,14 +418,6 @@ pub fn collect() -> Value {
         }
     };
 
-    let audit = newest_file(&root.join("state").join("1999-progress-audit"), |n| n.ends_with(".json") || n.ends_with(".png"))
-        .map(|p| {
-            json!({
-                "file": p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
-                "ageSecs": age_secs(&p).unwrap_or(0),
-            })
-        });
-
     json!({
         "ok": true,
         "root": root.display().to_string(),
@@ -467,17 +426,12 @@ pub fn collect() -> Value {
         "arch": arch,
         "settingsPresent": root.join("config").join("settings.json").is_file(),
         "modules": modules,
-        "procs": procs,
         "log": log,
         "history": history,
         "lastNotice": last_notice,
-        "arkGate": ark_gate,
-        "plans": { "ark": plans.0, "r1999": plans.1 },
         "shots": list_shots(&root),
         "run": run_lock(&root),
-        "supervision": supervision,
         "vision": vision,
-        "audit": audit,
     })
 }
 
@@ -505,4 +459,20 @@ pub fn open_log_dir() -> Result<String, String> {
         std::process::Command::new("xdg-open").arg(&dir).spawn().map_err(|e| e.to_string())?;
     }
     Ok(dir.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_running_uses_live_process_snapshot() {
+        // 自身进程一定在快照里；绝不存在的名字必须为 false。
+        let exe = std::env::current_exe().expect("current_exe");
+        let name = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        assert!(!name.is_empty());
+        assert!(any_running(&[name.as_str()]), "进程快照里应包含测试进程自身：{name}");
+        assert!(!any_running(&["gdops-no-such-process-xyz"]));
+        assert!(!any_running(&[]));
+    }
 }

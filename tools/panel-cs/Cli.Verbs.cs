@@ -59,7 +59,9 @@ namespace GdPanel
         //   回执 {Modules,EntryProblems,TotalProblems,Passed} 恰四格；「只有 PS 运行时才量得到」那一档不写文本假对面，
         //   继续由 Import-GdModules 装载期 throw 与留在门里的 Test-GdMergedEntry 承接。契约格 §11.278，改判登记 §11.279。
         //   既有 verb 的回执形状一枚没动)。
-        public const int ExpectedCount = 112;
+        // 阶段三（决策读）：112 → 113，链尾再加 read-1999-audit（读 state\1999-progress-audit 最新结果文件，只读不写）。
+        // 收尾（诊断）：113 → 114，链尾再加 pack-diagnostics（临时目录预览 zip，不带体检；密钥值已抹）。
+        public const int ExpectedCount = 114;
 
         // 顺序＝Cli.cs 分派链里的出现顺序（自检只比集合，不比顺序；顺序留着是为了肉眼对照分派链方便）。
         public static readonly string[] Names = new string[]
@@ -212,7 +214,11 @@ namespace GdPanel
             //      入闸＝settings 缺键／装包目录不在／interface.json 缺文件／没有 version 字段(全走 GdRuleException＝拒跑；
             //      三句原话就是玩家真会看到的那三句)；语义照抄 PS 原生：-match 与 -ne 对字符串都不分大小写。
             "read-m9a-install",
-            "compare-version-gap"
+            "compare-version-gap",
+            // ---- 阶段三（决策读）：面板「看审计证据」的真读出口，只读 state\1999-progress-audit 最新结果文件 ----
+            "read-1999-audit",
+            // ---- 收尾（诊断）：面板「诊断」按钮的打包出口（临时目录预览 zip；不带 status 体检） ----
+            "pack-diagnostics"
         };
 
         // "未知子命令"那句报错用的名册串：逐枚全名，不再有通配与纯计数。

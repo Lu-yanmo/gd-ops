@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // 否则助手页与右栏同时保存时，后写会覆盖先写，而且两边仍可能各自回读成功。
 static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static MAA_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+// 完整设置只读最近一次实况快照里的 VM 清单，不为了开设置再启动 MuMu 管理器。
+static VM_CHOICE_CACHE: Mutex<Option<Vec<Value>>> = Mutex::new(None);
 
 fn write_lock(lock: &'static Mutex<()>) -> Result<MutexGuard<'static, ()>, String> {
     lock.lock().map_err(|_| "配置写锁中毒：重启面板后再试".to_string())
@@ -105,6 +107,38 @@ fn listed(list: &[String], t: &str) -> bool {
 // 都不在名单 → 维持 MAA 配置里现有的 IsEnable。这里只做**展示聚合**，不改判定：
 // 勾选写的是 settings.ark 的两枚名单，下一轮由内核重建 gui.new.json，绝不直接写 MAA 配置。
 
+const CONFIGURED_SENTINEL: &str = "__CONFIGURED__";
+
+fn maa_absolute_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let unc = s.starts_with(r"\\") || s.starts_with("//");
+    drive || unc || s.starts_with('/')
+}
+
+/// MAA 公开投影：路径只以哨兵表达其“已配置”，绝不把本机路径送进前端。
+fn maa_public_value(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| {
+            let configured = k.eq_ignore_ascii_case("Filename")
+                && x.as_str().is_some_and(|s| !s.is_empty());
+            (k.clone(), if configured { json!(CONFIGURED_SENTINEL) } else { maa_public_value(x) })
+        }).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(maa_public_value).collect()),
+        Value::String(s) if maa_absolute_path(s) => json!(CONFIGURED_SENTINEL),
+        _ => v.clone(),
+    }
+}
+
+fn contains_configured_sentinel(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == CONFIGURED_SENTINEL,
+        Value::Array(a) => a.iter().any(contains_configured_sentinel),
+        Value::Object(o) => o.iter().any(|(k, x)| k == CONFIGURED_SENTINEL || contains_configured_sentinel(x)),
+        _ => false,
+    }
+}
+
 fn task_rows_from(text: &str, keep: &[String], off: &[String]) -> Result<Vec<Value>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("MAA 配置解析失败：{e}"))?;
     let arr = match dag(&v, &["Configurations", "Default", "TaskQueue"]).and_then(|x| x.as_array()) {
@@ -138,8 +172,8 @@ fn task_rows_from(text: &str, keep: &[String], off: &[String]) -> Result<Vec<Val
             "cur": cur,
             "control": if fight { "decision" } else { "settings" },
             "plan": strs(ci(item, "StagePlan")),
-            // 全量原样：右侧二级框按它渲染该任务的每一项；保存时只把改动过的键送回来。
-            "cfg": item.clone()
+            // 全量安全投影：右侧二级框据此渲染；Filename 与绝对路径只回只读哨兵。
+            "cfg": maa_public_value(item)
         }));
     }
     Ok(rows)
@@ -511,7 +545,17 @@ fn apply_task_patch(
     task_type: &str,
     name: &str,
     patch: &serde_json::Map<String, Value>,
+    base: &serde_json::Map<String, Value>,
 ) -> Result<(String, Vec<String>), String> {
+    if patch.len() > 64 {
+        return Err("一次改的项太多（超过 64 个）".to_string());
+    }
+    if patch.len() != base.len() || patch.keys().any(|k| !base.contains_key(k)) {
+        return Err("base 必须是对象，且键集合必须与 patch 完全一致".to_string());
+    }
+    if patch.values().any(contains_configured_sentinel) {
+        return Err("patch 含 __CONFIGURED__ 哨兵：受保护字段不能保存".to_string());
+    }
     let before: Value = serde_json::from_str(text).map_err(|e| format!("MAA 配置解析失败：{e}"))?;
     let arr = dag(&before, &["Configurations", "Default", "TaskQueue"])
         .and_then(|x| x.as_array())
@@ -519,11 +563,11 @@ fn apply_task_patch(
     let item = arr.get(idx).ok_or_else(|| format!("队列里没有第 {idx} 条（刷新再试）"))?;
     let ty = s_ci(item, "TaskType");
     if !ty.eq_ignore_ascii_case(task_type) {
-        return Err(format!("第 {idx} 条的类型是 {ty}，不是 {task_type}（队列刚变过？刷新再改）"));
+        return Err(format!("第 {idx} 条的任务类型已变：刷新后再改"));
     }
     let nm = s_ci(item, "Name");
     if !name.is_empty() && nm != name {
-        return Err(format!("第 {idx} 条的名字是「{nm}」，不是「{name}」（队列刚变过？刷新再改）"));
+        return Err(format!("第 {idx} 条的任务名已变：刷新后再改"));
     }
     let obj = task_obj_start(text, idx).ok_or_else(|| format!("定位不到第 {idx} 条的那一段"))?;
     let mut plans: Vec<(usize, usize, String)> = Vec::new();
@@ -533,6 +577,9 @@ fn apply_task_patch(
             return Err(format!("{k} 不归面板改（Name/TaskType/$type/IsEnable 由内核与队列勾选管）"));
         }
         let old = ci(item, k).ok_or_else(|| format!("MAA 这一条里没有键 {k}（面板不新增键）"))?;
+        if ci(item, k) != base.get(k) {
+            return Err(format!("{k} 的 base 与当前磁盘值不一致：刷新后再改"));
+        }
         check_new_value(k, old, v)?;
         if old == v {
             continue; // 没变的键一个字节都不动
@@ -571,7 +618,7 @@ fn apply_task_patch(
 }
 
 /// 保存一条 MAA 任务的若干键。MAA 在跑时拒写（它退出时会按内存回写，改了也白改）。
-pub fn maa_save_task(idx: usize, task_type: String, name: String, patch: Value) -> Result<Value, String> {
+pub fn maa_save_task(idx: usize, task_type: String, name: String, patch: Value, base: Value) -> Result<Value, String> {
     let _write_guard = write_lock(&MAA_CONFIG_WRITE_LOCK)?;
     if !valid_kind(&task_type) {
         return Err("任务类型名不合法（只收字母数字/下划线/连字符）".to_string());
@@ -580,14 +627,21 @@ pub fn maa_save_task(idx: usize, task_type: String, name: String, patch: Value) 
         Value::Object(m) => m,
         _ => return Err("改动得是对象（键 → 值）".to_string()),
     };
+    let base = match base {
+        Value::Object(m) => m,
+        _ => return Err("base 必须是对象，且键集合必须与 patch 完全一致".to_string()),
+    };
+    if patch.len() != base.len() || patch.keys().any(|k| !base.contains_key(k)) {
+        return Err("base 必须是对象，且键集合必须与 patch 完全一致".to_string());
+    }
     if patch.is_empty() {
-        return Ok(json!({"ok": true, "changed": [], "note": "没有改动"}));
+        return Ok(json!({"ok": true, "changed": [], "backupCreated": false, "note": "没有改动"}));
     }
     if patch.len() > 64 {
         return Err("一次改的项太多（超过 64 个）".to_string());
     }
     let root = root()?;
-    let s = read_settings(&root)?.ok_or_else(|| "config/settings.json 不在：先跑 setup.ps1".to_string())?;
+    let s = read_settings(&root).map_err(|e| scrub(&e))?.ok_or_else(|| "config/settings.json 不在：先跑 setup.ps1".to_string())?;
     let p = ci(&s, "paths").cloned().unwrap_or(json!({}));
     let exe_name = stem(&s_ci(&p, "maaExe"));
     if !exe_name.is_empty() && crate::live::any_running(&[exe_name.as_str()]) {
@@ -597,48 +651,49 @@ pub fn maa_save_task(idx: usize, task_type: String, name: String, patch: Value) 
     if !cfg.is_file() {
         return Err("MAA 配置不在（settings.paths.maaDir + maaConfig 指向的那份）".to_string());
     }
-    let raw = fs::read(&cfg).map_err(|e| format!("读 MAA 配置失败：{e}"))?;
+    let raw = fs::read(&cfg).map_err(|e| scrub(&format!("读 MAA 配置失败：{e}")))?;
     let had_bom = raw.starts_with(&[0xEF, 0xBB, 0xBF]);
     let body = if had_bom { &raw[3..] } else { &raw[..] };
     let text = std::str::from_utf8(body)
         .map_err(|_| "MAA 配置不是 UTF-8".to_string())?
         .to_string();
-    let (out, changed) = apply_task_patch(&text, idx, &task_type, &name, &patch)?;
+    let (out, changed) = apply_task_patch(&text, idx, &task_type, &name, &patch, &base)
+        .map_err(|e| scrub(&e))?;
     if changed.is_empty() {
-        return Ok(json!({"ok": true, "changed": [], "note": "跟文件里一致，没写盘"}));
+        return Ok(json!({"ok": true, "changed": [], "backupCreated": false, "note": "跟文件里一致，没写盘"}));
     }
-    let bk = backup(&root, &cfg)
+    backup(&root, &cfg)
         .ok_or_else(|| "写前备份失败：拒绝改写 MAA 配置".to_string())?;
     let mut bytes = Vec::new();
     if had_bom {
         bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
     bytes.extend_from_slice(out.as_bytes());
-    fs::write(&cfg, &bytes).map_err(|e| format!("写 MAA 配置失败：{e}"))?;
-    // 写后回读：逐键对平；不对就明说从 backups 拷回。
-    let v2 = fs::read(&cfg)
-        .ok()
-        .map(|b| {
-            let body = if b.starts_with(&[0xEF, 0xBB, 0xBF]) { b[3..].to_vec() } else { b };
-            serde_json::from_slice::<Value>(&body)
-        })
-        .and_then(|r| r.ok())
-        .ok_or_else(|| "写盘后 MAA 配置读不回来了".to_string())?;
-    let item = dag(&v2, &["Configurations", "Default", "TaskQueue"])
-        .and_then(|x| x.as_array())
-        .and_then(|a| a.get(idx))
-        .ok_or_else(|| "写盘后队列里找不到这一条".to_string())?;
-    for (k, v) in &patch {
-        if ci(item, k) != Some(v) {
-            return Err(format!("写盘后回读 {k} 不一致：请从 backups/ 把上一份拷回来，再手动改这一项"));
-        }
-    }
+    fs::write(&cfg, &bytes).map_err(|e| scrub(&format!("写 MAA 配置失败：{e}")))?;
+    // 写后回读：原始字节与整份 JSON 必须同时对平。
+    let verify_raw = fs::read(&cfg).map_err(|e| scrub(&format!("写后回读失败：{e}")))?;
+    let expected: Value = serde_json::from_str(&out).map_err(|e| format!("写后预期解析失败：{e}"))?;
+    verify_config_bytes(&verify_raw, &bytes, &expected, "MAA")?;
     Ok(json!({
         "ok": true,
         "changed": changed,
-        "backup": bk,
+        "backupCreated": true,
         "note": format!("已写入 MAA 配置第 {idx} 条（{task_type}）：只动这几项的值，其余字节原样")
     }))
+}
+
+/// 写后回读同时校验原始字节与整份 JSON；语义相同但字节漂移也不能算成功。
+fn verify_config_bytes(bytes: &[u8], expected_bytes: &[u8], expected: &Value, kind: &str) -> Result<(), String> {
+    if bytes != expected_bytes {
+        return Err(format!("写盘后{kind}原始字节回读不一致：请从 backups/ 恢复上一份"));
+    }
+    let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes[..] };
+    let verify: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("写后{kind}配置解析失败：{e}"))?;
+    if &verify != expected {
+        return Err(format!("写盘后{kind}整份配置回读不一致：请从 backups/ 恢复上一份"));
+    }
+    Ok(())
 }
 
 fn join_rel(dir: &str, rel: &str) -> PathBuf {
@@ -896,8 +951,15 @@ pub fn state() -> Result<Value, String> {
             }))
         }
     };
-    let maa = maa_state(&root, &settings);
-    let m9a = m9a_state(&root, &settings);
+    // maa_state 与 m9a_state 彼此独立：并起来跑，墙钟时间从「两段之和」变成「较慢的那段」。
+    let (maa, m9a) = std::thread::scope(|s| {
+        let th_maa = s.spawn(|| maa_state(&root, &settings));
+        let th_m9a = s.spawn(|| m9a_state(&root, &settings));
+        (
+            th_maa.join().unwrap_or_else(|_| json!({})),
+            th_m9a.join().unwrap_or_else(|_| json!({})),
+        )
+    });
     let runtime_flags = runtime_flags(&settings);
     Ok(json!({"settingsPresent": true, "runtimeFlags": runtime_flags, "maa": maa, "m9a": m9a}))
 }
@@ -918,6 +980,564 @@ fn runtime_flags(settings: &Value) -> Value {
         _ => Value::Null,
     });
     Value::Object(out)
+}
+
+/* ══ 完整设置：只投影白名单视图；原始 JSON、路径与密钥不离开 Rust ══ */
+
+fn choices(values: Vec<String>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    values.into_iter().filter(|v| seen.insert(v.clone()))
+        .map(|v| json!({"value": v, "label": v})).collect()
+}
+
+fn with_current(mut list: Vec<Value>, current: &Value) -> Vec<Value> {
+    let scalar = match current {
+        Value::String(s) => Some(Value::String(s.clone())),
+        Value::Number(n) if n.as_i64().is_some() => Some(Value::Number(n.clone())),
+        _ => None,
+    };
+    if let Some(v) = scalar {
+        let text = v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())).unwrap_or_default();
+        if !text.is_empty() && !list.iter().any(|x| x.get("value") == Some(&v)) {
+            list.push(json!({"value": v, "label": format!("{text}（现值）")}));
+        }
+    }
+    if let Value::Array(a) = current {
+        for x in a.iter().filter_map(|x| x.as_str()) {
+            if !x.is_empty() && !list.iter().any(|c| c.get("value").and_then(|v| v.as_str()) == Some(x)) {
+                list.push(json!({"value": x, "label": format!("{x}（现值）")}));
+            }
+        }
+    }
+    list
+}
+
+fn setting_view(
+    settings: &Value,
+    key: &str,
+    label: &str,
+    control: &str,
+    mut opts: Vec<Value>,
+    hint: &str,
+    danger: bool,
+    display: Option<String>,
+) -> Value {
+    let current = get_path(settings, key);
+    let spec = spec_for(key);
+    let expected = spec.as_ref().map(|s| s.kind);
+    let status = if current.is_none() {
+        "missing"
+    } else {
+        match expected {
+            Some(kind) if kind_known(kind, current.unwrap()) => "known",
+            Some(_) => "wrong_type",
+            None => "known",
+        }
+    };
+    let readonly = control == "readonly" || control == "secret" || display.is_some();
+    if !readonly {
+        let choice_current = if control == "multi" {
+            current.and_then(|x| x.as_str()).map(|s| Value::Array(split_stage_text(s).into_iter().map(Value::String).collect()))
+                .unwrap_or_else(|| current.cloned().unwrap_or(Value::Null))
+        } else { current.cloned().unwrap_or(Value::Null) };
+        opts = with_current(opts, &choice_current);
+        if control == "farm" {
+            for row in current.and_then(|x| x.as_array()).into_iter().flatten() {
+                if let Ok(parsed) = farm_row(row) {
+                    if !parsed.item.is_empty() && !opts.iter().any(|x| x.get("value").and_then(|v| v.as_str()) == Some(&parsed.item)) {
+                        opts.push(json!({"value": parsed.item, "label": format!("{}（现值）", parsed.item)}));
+                    }
+                }
+            }
+        }
+    }
+    let no_candidates = !readonly && matches!(control, "select" | "multi") && opts.is_empty();
+    let writable = !readonly && !no_candidates && status == "known" && spec.is_some();
+    let value = if let Some(d) = display {
+        Value::String(d)
+    } else if readonly {
+        match current {
+            Some(Value::String(s)) if !s.is_empty() => json!("已配置"),
+            Some(Value::Array(a)) if !a.is_empty() => json!("已配置"),
+            Some(Value::Bool(_)) | Some(Value::Number(_)) => json!("已配置"),
+            _ => json!("未配置"),
+        }
+    } else {
+        current.cloned().unwrap_or(Value::Null)
+    };
+    json!({
+        "key": key,
+        "label": label,
+        "control": if no_candidates { "readonly" } else { control },
+        "value": value,
+        "base": if writable { current.cloned().unwrap_or(Value::Null) } else { Value::Null },
+        "choices": opts,
+        "status": status,
+        "writable": writable,
+        "danger": danger,
+        "hint": if no_candidates { "候选目录暂时读不到；保留现值，不开放自由输入" } else { hint }
+    })
+}
+
+fn secret_view(settings: &Value, key: &str, label: &str, env: &str, hint: &str) -> Value {
+    let configured = match get_path(settings, key) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    };
+    let env_ready = !env.is_empty() && std::env::var(env).map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let text = if configured { "settings 已配置" } else if env_ready { "环境变量已配置" } else { "未配置" };
+    json!({
+        "key": key, "label": label, "control": "secret", "value": text, "base": Value::Null,
+        "choices": [], "status": "known", "writable": false, "danger": false, "hint": hint
+    })
+}
+
+fn path_view(settings: &Value, key: &str, label: &str) -> Value {
+    let configured = matches!(get_path(settings, key), Some(Value::String(s)) if !s.trim().is_empty());
+    setting_view(settings, key, label, "readonly", Vec::new(), "本地路径不送进页面；请用配置件或 setup 修改", false,
+        Some(if configured { "已配置" } else { "未配置" }.to_string()))
+}
+
+fn safe_url(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() { return "未配置".to_string(); }
+    if t.contains('@') { return "已配置（地址凭据已隐藏）".to_string(); }
+    let clean = t.split(['?', '#']).next().unwrap_or(t);
+    if let Some((scheme, rest)) = clean.split_once("://") {
+        let host = rest.split('/').next().unwrap_or("");
+        if !host.is_empty() { return format!("{scheme}://{host}"); }
+    }
+    "已配置（地址已隐藏）".to_string()
+}
+
+fn stage_choices(settings: &Value) -> Vec<Value> {
+    let p = ci(settings, "paths").cloned().unwrap_or(json!({}));
+    let dir = s_ci(&p, "maaDir");
+    res_file(&dir, &["stages.json"])
+        .and_then(|v| v.as_array().cloned())
+        .map(|a| choices(a.iter().filter_map(|x| x.get("code").and_then(|s| s.as_str()).map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+fn maa_fight_choices(settings: &Value) -> Vec<Value> {
+    let root = match root() { Ok(r) => r, Err(_) => return Vec::new() };
+    let cfg = maa_cfg_path(&root, settings);
+    let Some(v) = read_json_loose(&cfg) else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(a) = dag(&v, &["Configurations", "Default", "TaskQueue"]).and_then(|x| x.as_array()) {
+        for item in a {
+            if !s_ci(item, "TaskType").eq_ignore_ascii_case("Fight") { continue; }
+            let name = s_ci(item, "Name");
+            if !name.is_empty() { out.push(name); }
+        }
+    }
+    choices(out)
+}
+
+fn instance_choices(settings: &Value) -> Vec<Value> {
+    let p = ci(settings, "paths").cloned().unwrap_or(json!({}));
+    let dir = join_rel(&s_ci(&p, "m9aDir"), &s_ci(&p, "m9aInstancesDir"));
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("json")).unwrap_or(false)).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        let Some(v) = read_json_loose(&f) else { continue };
+        let name = s_ci(&v, "InstanceName");
+        if !name.is_empty() { out.push(name); }
+    }
+    choices(out)
+}
+
+fn module_choices(root: &Path) -> Vec<Value> {
+    let mut out: Vec<String> = fs::read_dir(root.join("lib"))
+        .map(|rd| rd.flatten().filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.strip_suffix("-module.ps1").map(String::from)
+        }).collect()).unwrap_or_default();
+    out.sort();
+    choices(out)
+}
+
+fn material_choices(settings: &Value) -> Vec<Value> {
+    let p = ci(settings, "paths").cloned().unwrap_or(json!({}));
+    let dir = s_ci(&p, "maaDir");
+    let Some(index) = res_file(&dir, &["item_index.json"]) else { return Vec::new() };
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(o) = index.as_object() {
+        for (id, item) in o {
+            if item.get("classifyType").and_then(|x| x.as_str()).unwrap_or("").eq_ignore_ascii_case("MATERIAL") {
+                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                if name.is_empty() { continue; }
+                out.push(json!({"value": id, "label": format!("{name} · {id}")}));
+                out.push(json!({"value": name, "label": name}));
+            }
+        }
+    }
+    out
+}
+
+fn split_stage_text(s: &str) -> Vec<String> {
+    s.split([' ', '\t', '\r', '\n', ',', '，', '、', ';', '；'])
+        .map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
+}
+
+struct FarmRow {
+    raw: Value,
+    string_form: bool,
+    item_key: &'static str,
+    target_key: &'static str,
+    item: String,
+    stages: Vec<String>,
+    stages_string: bool,
+}
+
+fn clean_farm_text(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(|c| c.is_control())
+}
+
+fn farm_count(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn farm_row(raw: &Value) -> Result<FarmRow, String> {
+    if let Value::String(s) = raw {
+        let t = s.trim();
+        let Some((item, rest)) = t.split_once(['=', '＝']) else { return Err("补刷字符串看不懂".to_string()) };
+        let Some((target, stages)) = rest.split_once('@') else { return Err("补刷字符串缺目标数量".to_string()) };
+        let item = item.trim();
+        let target = target.trim().parse::<i64>().map_err(|_| "补刷目标不是整数".to_string())?;
+        if !clean_farm_text(item, 120) || target <= 0 || target > i32::MAX as i64 {
+            return Err("补刷材料或目标数量不合法".to_string());
+        }
+        let stages = split_stage_text(stages);
+        if stages.len() > 32 || stages.iter().any(|x| !clean_farm_text(x, 60)) {
+            return Err("补刷关卡列表不合法".to_string());
+        }
+        return Ok(FarmRow { raw: raw.clone(), string_form: true, item_key: "item", target_key: "target",
+            item: item.to_string(), stages, stages_string: false });
+    }
+    let o = raw.as_object().ok_or_else(|| "补刷条目只收字符串或对象".to_string())?;
+    let item_key = if o.get("item").and_then(|x| x.as_str()).is_some_and(|x| !x.trim().is_empty()) { "item" }
+        else if o.get("name").and_then(|x| x.as_str()).is_some_and(|x| !x.trim().is_empty()) { "name" }
+        else { return Err("补刷条目缺 item/name".to_string()) };
+    let item = o.get(item_key).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if let (Some(a), Some(b)) = (o.get("item").and_then(|x| x.as_str()), o.get("name").and_then(|x| x.as_str())) {
+        if !a.trim().is_empty() && !b.trim().is_empty() && a.trim() != b.trim() { return Err("item/name 冲突".to_string()); }
+    }
+    // 与内核 Gd.Str + int.TryParse 对齐：数字字符串也可；target 解析为 0 时回落 count。
+    let parsed_target = o.get("target").and_then(farm_count);
+    let target = match parsed_target {
+        Some(0) => o.get("count").and_then(farm_count).ok_or_else(|| "补刷条目缺 target/count".to_string())?,
+        Some(n) => n,
+        None => o.get("count").and_then(farm_count).ok_or_else(|| "补刷条目缺 target/count".to_string())?,
+    };
+    let target_key = if parsed_target.is_some() { "target" } else { "count" };
+    if !clean_farm_text(&item, 120) || target <= 0 || target > i32::MAX as i64 {
+        return Err("补刷材料或目标数量不合法".to_string());
+    }
+    let stages_string = o.get("stages").is_some_and(|x| x.is_string());
+    let stages = match o.get("stages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => split_stage_text(s),
+        Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(str::to_string)
+            .ok_or_else(|| "补刷关卡只能放字符串".to_string())).collect::<Result<Vec<_>, _>>()?,
+        _ => return Err("补刷 stages 类型不合法".to_string()),
+    };
+    if stages.len() > 32 || stages.iter().any(|x| !clean_farm_text(x, 60)) {
+        return Err("补刷关卡列表不合法".to_string());
+    }
+    Ok(FarmRow { raw: raw.clone(), string_form: false, item_key, target_key, item, stages, stages_string })
+}
+
+fn farm_targets_valid(v: &Value) -> bool {
+    v.as_array().map(|a| a.len() <= 128 && a.iter().all(|x| farm_row(x).is_ok())).unwrap_or(false)
+}
+
+fn weekday_plan_valid(v: &Value) -> bool {
+    v.as_object().map(|o| o.iter().all(|(k, x)| {
+        if matches!(k.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+            x.as_str().map(|s| s.chars().count() <= 120 && !s.chars().any(|c| c.is_control())).unwrap_or(false)
+        } else { true }
+    })).unwrap_or(false)
+}
+
+fn kind_known(kind: Kind, v: &Value) -> bool {
+    match kind {
+        Kind::Bool => v.is_boolean(),
+        Kind::Int => v.as_i64().is_some(),
+        Kind::Str => v.as_str().is_some(),
+        Kind::StrList => v.as_array().map(|a| a.iter().all(|x| x.as_str().is_some_and(|s| !s.contains('\0')))).unwrap_or(false),
+        Kind::WeekPlan => weekday_plan_valid(v),
+        Kind::FarmTargets => farm_targets_valid(v),
+    }
+}
+
+fn int_presets(key: &str) -> &'static [i64] {
+    match key {
+        "ark.activityCacheMaxHours" => &[1, 6, 12, 24, 48, 72],
+        "runtime.arkLauncherMaxChecks" => &[1, 2, 3, 6, 10],
+        "runtime.visionMaxRescue" => &[1, 2, 3, 5],
+        "runtime.supervisorMaxInterventions" => &[0, 1, 2, 3],
+        "runtime.arkWindowTimeoutSeconds" => &[30, 60, 120, 180, 300, 600],
+        "runtime.arkWarmupSeconds" => &[0, 10, 25, 60, 120],
+        "runtime.arkUpdateWaitSeconds" => &[300, 600, 1200, 2400, 3600],
+        "runtime.mumuBootTimeoutSeconds" => &[60, 120, 240, 360, 600],
+        "runtime.visionTimeoutSeconds" => &[15, 30, 45, 60, 90, 120],
+        "runtime.idleConfirmSeconds" => &[0, 30, 60, 75, 120],
+        "runtime.supervisorIntervalSeconds" => &[15, 30, 60, 90, 120, 300],
+        "runtime.arkStartTimeoutMinutes" => &[1, 3, 5, 10, 12, 20],
+        "runtime.r1999StartTimeoutMinutes" => &[1, 3, 5, 10, 15, 20],
+        "runtime.arkTimeoutMinutes" => &[30, 45, 60, 70, 90, 120],
+        "runtime.r1999TimeoutMinutes" => &[30, 60, 85, 120, 180],
+        "runtime.stallTimeoutMinutes" => &[1, 5, 10, 15, 22, 30, 60],
+        "runtime.taskWaitMinutes" => &[30, 60, 120, 200, 240, 360],
+        "runtime.supervisorQuietMinutes" => &[5, 10, 20, 30, 45, 60],
+        _ => &[],
+    }
+}
+
+fn int_choices(key: &str) -> Vec<Value> {
+    int_presets(key).iter().map(|n| json!({"value": n, "label": n})).collect()
+}
+
+fn int_view(settings: &Value, key: &str, label: &str, hint: &str) -> Value {
+    setting_view(settings, key, label, "select", int_choices(key), hint, false, None)
+}
+
+fn coerce_week_plan(current: &Value, input: &Value) -> Result<Value, String> {
+    let old = current.as_object().ok_or_else(|| "原值不是星期计划对象".to_string())?;
+    let new = input.as_object().ok_or_else(|| "星期计划只收对象".to_string())?;
+    for (k, v) in old {
+        if !matches!(k.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") && new.get(k) != Some(v) {
+            return Err(format!("未知旧键 {k} 不能改或删"));
+        }
+    }
+    let mut out = old.clone();
+    for (k, v) in new {
+        if matches!(k.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+            let s = v.as_str().ok_or_else(|| format!("星期 {k} 只收关卡字符串"))?;
+            if s.chars().count() > 120 || s.chars().any(|c| c.is_control()) {
+                return Err(format!("星期 {k} 的关卡不合法"));
+            }
+            out.insert(k.clone(), Value::String(s.to_string()));
+        } else if old.get(k) != Some(v) {
+            return Err(format!("未知键 {k} 不归面板改"));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn coerce_farm_targets(current: &Value, input: &Value) -> Result<Value, String> {
+    let old = current.as_array().ok_or_else(|| "原值不是补刷数组".to_string())?;
+    let rows = input.as_array().ok_or_else(|| "补刷目标只收数组".to_string())?;
+    if rows.len() > 128 {
+        return Err("补刷条目最多 128 条".to_string());
+    }
+    // 删除只认末尾，避免旧条目的未知字段在索引漂移后错绑到另一条材料。
+    for (i, row) in rows.iter().enumerate() {
+        if row.get("index").and_then(|x| x.as_u64()) != Some(i as u64) {
+            return Err("补刷条目只能追加或删除末尾，不能重排".to_string());
+        }
+        for k in row.as_object().ok_or_else(|| "补刷条目只收对象")?.keys() {
+            if !matches!(k.as_str(), "index" | "item" | "target" | "stages") {
+                return Err(format!("补刷条目不能改未知字段 {k}"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let item = row.get("item").and_then(|x| x.as_str()).ok_or_else(|| format!("补刷第 {i} 条缺材料"))?.trim().to_string();
+        let target = row.get("target").and_then(|x| x.as_i64()).ok_or_else(|| format!("补刷第 {i} 条缺目标数量"))?;
+        let stages = row.get("stages").and_then(|x| x.as_array()).ok_or_else(|| format!("补刷第 {i} 条缺关卡列表"))?;
+        if !clean_farm_text(&item, 120) || target <= 0 || target > i32::MAX as i64 || stages.len() > 32 {
+            return Err(format!("补刷第 {i} 条不合法"));
+        }
+        let stages: Vec<String> = stages.iter().map(|x| x.as_str().map(str::to_string)
+            .ok_or_else(|| format!("补刷第 {i} 条关卡只能放字符串"))).collect::<Result<_, _>>()?;
+        if stages.iter().any(|x| !clean_farm_text(x, 60)) { return Err(format!("补刷第 {i} 条关卡不合法")); }
+        if i >= old.len() {
+            out.push(json!({"item": item, "target": target, "stages": stages}));
+            continue;
+        }
+        let before = farm_row(&old[i])?;
+        if before.string_form {
+            let mut s = format!("{item}={target}");
+            if !stages.is_empty() { s.push('@'); s.push_str(&stages.join(",")); }
+            out.push(json!(s));
+        } else {
+            let mut obj = before.raw.as_object().cloned().ok_or_else(|| "补刷原值不是对象".to_string())?;
+            obj.insert(before.item_key.to_string(), json!(item));
+            obj.insert(before.target_key.to_string(), json!(target));
+            if obj.contains_key("stages") || !stages.is_empty() {
+                obj.insert("stages".to_string(), if before.stages_string { json!(stages.join(",")) } else { json!(stages) });
+            }
+            out.push(Value::Object(obj));
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+pub fn full_settings() -> Result<Value, String> {
+    let root = root()?;
+    let settings = read_settings(&root)?.unwrap_or_else(|| json!({}));
+    let present = settings_path(&root).is_file();
+    let stages = stage_choices(&settings);
+    let fights = maa_fight_choices(&settings);
+    let instances = instance_choices(&settings);
+    let modules = module_choices(&root);
+    let vm_list = VM_CHOICE_CACHE.lock().ok().and_then(|x| x.clone()).unwrap_or_default();
+    let vms: Vec<Value> = vm_list.iter().filter_map(|v| {
+        let index = v.get("index").and_then(|x| x.as_str())?;
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        Some(json!({"value": index, "label": format!("{index} · {name}")}))
+    }).collect();
+    let queue_types = maa_cfg_path(&root, &settings).is_file().then(|| queue_types(&maa_cfg_path(&root, &settings)).unwrap_or_default()).unwrap_or_default();
+
+    let runtime = vec![
+        setting_view(&settings, "runtime.retryOnce", "失败重试一次", "toggle", Vec::new(), "整轮失败后的自动重试", false, None),
+        setting_view(&settings, "runtime.blockSleep", "阻止系统睡眠", "toggle", Vec::new(), "只影响运行期间", false, None),
+        setting_view(&settings, "runtime.keepScreenOn", "保持屏幕常亮", "toggle", Vec::new(), "含屏保防护；下一轮生效", false, None),
+        setting_view(&settings, "runtime.arkRequiresElevation", "方舟需要管理员权限", "toggle", Vec::new(), "可能触发 UAC；下一次启动生效", true, None),
+        setting_view(&settings, "runtime.launchArkFromHelper", "由脚本启动方舟", "toggle", Vec::new(), "先拉端游、等窗口，再启动 MAA", false, None),
+        setting_view(&settings, "runtime.quitAssistantAfter", "跑完退出助手", "toggle", Vec::new(), "下一轮生效", false, None),
+        setting_view(&settings, "runtime.closeArknightsAfter", "跑完关闭方舟", "toggle", Vec::new(), "会关闭游戏进程；下一轮生效", true, None),
+        setting_view(&settings, "runtime.closeEmulatorAfter", "跑完关闭模拟器", "toggle", Vec::new(), "会关闭模拟器进程；下一轮生效", true, None),
+        setting_view(&settings, "runtime.takeOverAssistant", "接管已在运行的助手", "toggle", Vec::new(), "影响运行中的助手；下一轮生效", true, None),
+        setting_view(&settings, "runtime.abortOnMaaStallWarning", "MAA 停滞告警即失败", "toggle", Vec::new(), "避免整晚空等", false, None),
+        setting_view(&settings, "runtime.benignMaaErrors", "MAA 忽略噪音", "readonly", Vec::new(), "自由文本名单可能含日志内容；只报是否配置", false, None),
+        setting_view(&settings, "runtime.arkVisionRescue", "方舟视觉救援", "toggle", Vec::new(), "只在异常路径触发，会发送本地截图", true, None),
+        setting_view(&settings, "runtime.mumuVisionRescue", "模拟器视觉救援", "toggle", Vec::new(), "旧配置缺键时保持未知，不自动补 false", true, None),
+        setting_view(&settings, "runtime.visionAllowReward", "允许视觉领取奖励", "toggle", Vec::new(), "实验功能：可能推进游戏状态", true, None),
+        setting_view(&settings, "runtime.supervisor", "启用监督进程", "toggle", Vec::new(), "只旁观与限次重启助手，不点鼠标", false, None),
+        setting_view(&settings, "runtime.m9aCliArgs", "M9A 使用命令行入口", "toggle", Vec::new(), "缺键与 false 语义不同；面板不自动补键", false, None),
+        setting_view(&settings, "runtime.m9aInstanceArg", "M9A 实例参数形式", "select", vec![
+            json!({"value":"", "label":"实例 ID（默认）"}), json!({"value":"id", "label":"实例 ID"}), json!({"value":"name", "label":"显示名"})],
+            "空值与 id 都按实例 ID；name 按显示名", false, None),
+        setting_view(&settings, "runtime.m9aForceStart", "M9A 强制启动", "toggle", Vec::new(), "可能绕过已在运行检查；下一次启动生效", true, None),
+        setting_view(&settings, "runtime.rustEnabled", "启用 Rust 内核", "toggle", Vec::new(), "切换执行后端；下一次启动生效", true, None),
+    ];
+    let runtime_ark = vec![
+        int_view(&settings, "runtime.arkLauncherMaxChecks", "启动器点击预算", "每轮最多尝试点击启动器的次数；缺键保持未知"),
+        int_view(&settings, "runtime.arkWindowTimeoutSeconds", "方舟窗口等待", "等待端游窗口出现的秒数"),
+        int_view(&settings, "runtime.arkWarmupSeconds", "方舟预热等待", "窗口出现后继续等待的秒数"),
+        int_view(&settings, "runtime.arkUpdateWaitSeconds", "更新等待上限", "启动器更新阶段等待秒数；缺键保持未知"),
+        int_view(&settings, "runtime.arkStartTimeoutMinutes", "方舟启动超时", "分钟；应小于方舟整轮超时"),
+        int_view(&settings, "runtime.arkTimeoutMinutes", "方舟整轮超时", "分钟；0 等旧值只允许原样保留"),
+        int_view(&settings, "runtime.mumuBootTimeoutSeconds", "模拟器启动超时", "秒；等待安卓系统启动"),
+        int_view(&settings, "runtime.visionMaxRescue", "每路视觉救援预算", "0 不能关闭救援；0 等旧值只允许原样保留"),
+        int_view(&settings, "runtime.visionTimeoutSeconds", "视觉请求超时", "秒；每一路截图请求"),
+        int_view(&settings, "runtime.idleConfirmSeconds", "空闲确认等待", "秒；0 表示尽快确认"),
+    ];
+    let runtime_supervisor = vec![
+        int_view(&settings, "runtime.supervisorIntervalSeconds", "监督巡检间隔", "秒；硬下限 15"),
+        int_view(&settings, "runtime.supervisorMaxInterventions", "监督干预上限", "整个监督会话共享；0 为纯报告"),
+        int_view(&settings, "runtime.supervisorQuietMinutes", "安静期阈值", "分钟；硬下限 5，建议不小于停滞阈值"),
+        int_view(&settings, "runtime.stallTimeoutMinutes", "任务停滞阈值", "分钟；应小于本轮总时限"),
+        int_view(&settings, "runtime.taskWaitMinutes", "任务等待与回显", "分钟；只控制脚本等待，不终止任务"),
+        int_view(&settings, "runtime.r1999StartTimeoutMinutes", "1999 启动超时", "分钟；应小于 1999 整轮超时"),
+        int_view(&settings, "runtime.r1999TimeoutMinutes", "1999 整轮超时", "分钟；0 等旧值只允许原样保留"),
+    ];
+    let materials = material_choices(&settings);
+    let week_choices = vec![json!({"value":"", "label":"跟随默认关卡"})].into_iter()
+        .chain(stages.iter().cloned()).collect::<Vec<_>>();
+    let mut ark = vec![
+        setting_view(&settings, "ark.defaultStage", "默认关卡", "multi", stages.clone(), "至少保留一关；保存为逗号分隔字符串", false, None),
+        setting_view(&settings, "ark.planByWeekday", "每日长草计划", "weekday", week_choices, "周一=1，周日=7；缺日期回落默认关卡", false, None),
+        setting_view(&settings, "ark.finishAllSanityWith", "理智清空方式", "select", vec![json!({"value":"", "label":"不指定"})].into_iter().chain(fights).collect(), "候选取 MAA 战斗任务名", false, None),
+        setting_view(&settings, "ark.keepQueuesEnabled", "保留队列", "multi", choices(queue_types.clone()), "按住 Ctrl 多选", false, None),
+        setting_view(&settings, "ark.disableQueues", "禁用队列", "multi", choices(queue_types), "按住 Ctrl 多选", false, None),
+        setting_view(&settings, "ark.farmAppend", "长草追加补刷", "toggle", Vec::new(), "配合补刷目标与次数", false, None),
+        setting_view(&settings, "ark.farmMaxTimesPerRound", "每轮最多补刷", "select", [1,2,4,6,8,12,20,30].iter().map(|n| json!({"value": n, "label": n})).collect(), "1~30；旧 0 只在原样保留时合法", false, None),
+        setting_view(&settings, "ark.farmTargets", "补刷材料目标", "farm", materials, "target 是目标持有总数；只追加或删除末尾条目", false, None),
+        int_view(&settings, "ark.activityCacheMaxHours", "活动缓存年龄告警", "小时；只告警，不丢弃缓存"),
+        setting_view(&settings, "ark.alsoEnableMainFight", "同时开主关卡", "toggle", Vec::new(), "下一轮生效", false, None),
+        setting_view(&settings, "ark.shopDoneStopsEvent", "商店完成后停止活动", "toggle", Vec::new(), "下一轮生效", false, None),
+        setting_view(&settings, "ark.eventRequiresAck", "活动需要确认", "toggle", Vec::new(), "未确认时不自动推进活动", false, None),
+    ];
+    if let Some(farm) = ark.iter_mut().find(|x| x.get("key").and_then(|v| v.as_str()) == Some("ark.farmTargets")) {
+        let mut stage_opts = stages;
+        for row in get_path(&settings, "ark.farmTargets").and_then(|x| x.as_array()).into_iter().flatten() {
+            if let Ok(parsed) = farm_row(row) {
+                for stage in parsed.stages {
+                    if !stage_opts.iter().any(|x| x.get("value").and_then(|v| v.as_str()) == Some(&stage)) {
+                        stage_opts.push(json!({"value": stage, "label": format!("{stage}（现值）")}));
+                    }
+                }
+            }
+        }
+        farm.as_object_mut().expect("farm setting object").insert("stageChoices".to_string(), Value::Array(stage_opts));
+    }
+    let r1999 = vec![
+        setting_view(&settings, "re1999.planToInstance.idle", "日常方案实例", "select", instances.clone(), "按 M9A 实例显示名定位", false, None),
+        setting_view(&settings, "re1999.planToInstance.event", "活动方案实例", "select", instances.clone(), "按 M9A 实例显示名定位", false, None),
+        setting_view(&settings, "re1999.planToInstance.rerun", "重跑方案实例", "select", instances, "按 M9A 实例显示名定位", false, None),
+        setting_view(&settings, "re1999.mainStoryRequiresAck", "主线需要确认", "toggle", Vec::new(), "未确认时不自动推进主线", false, None),
+        setting_view(&settings, "re1999.shopDoneStopsEvent", "商店完成后停止活动", "toggle", Vec::new(), "下一轮生效", false, None),
+        setting_view(&settings, "mumu.vmIndex", "MuMu 实例序号", "select", vms, "候选取自最近一次实况快照；读不到时只保留现值", false, None),
+    ];
+    let vision_url = s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "visionBaseUrl");
+    let kb_url = s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "kbBaseUrl");
+    let activity_url = s_ci(&ci(&settings, "ark").cloned().unwrap_or(json!({})), "activityApiUrl");
+    let vision = vec![
+        setting_view(&settings, "runtime.visionModel", "视觉模型", "readonly", Vec::new(), "模型名以服务端实际支持为准；当前无已验证目录，不开放自由输入", false,
+            Some(s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "visionModel"))),
+        setting_view(&settings, "runtime.visionBaseUrl", "视觉接口", "readonly", Vec::new(), "只显示协议与主机，隐藏路径、查询与凭据", false, Some(safe_url(&vision_url))),
+        secret_view(&settings, "runtime.visionApiKey", "视觉密钥", "DASHSCOPE_API_KEY", "永不回传、不编辑、不清空；优先读环境变量"),
+        setting_view(&settings, "runtime.kbBaseUrl", "知识库接口", "readonly", Vec::new(), "只显示协议与主机，隐藏路径、查询与凭据", false, Some(safe_url(&kb_url))),
+        setting_view(&settings, "runtime.kbEmbedModel", "向量模型", "readonly", Vec::new(), "当前无已验证目录，不开放自由输入", false,
+            Some(s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "kbEmbedModel"))),
+        setting_view(&settings, "runtime.kbRerankModel", "重排模型", "readonly", Vec::new(), "当前无已验证目录，不开放自由输入", false,
+            Some(s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "kbRerankModel"))),
+        setting_view(&settings, "runtime.kbAgentGames", "知识库启用游戏", "multi", modules.clone(), "按已注册插件多选；空列表由内核回落到旧单值", false, None),
+        setting_view(&settings, "runtime.kbAgentGame", "知识库旧版单游戏", "select", vec![json!({"value":"", "label":"不指定"})].into_iter().chain(modules).collect(), "仅在 kbAgentGames 为空或未配置时生效", false, None),
+    ];
+    let notify = vec![
+        setting_view(&settings, "notify.toast", "桌面通知", "toggle", Vec::new(), "下一轮生效", false, None),
+        setting_view(&settings, "notify.writeHistory", "写历史记录", "toggle", Vec::new(), "控制 history.csv 记录", false, None),
+        secret_view(&settings, "notify.webhook", "通知 Webhook", "", "永不回传、不编辑、不清空"),
+    ];
+    let schedule = vec![
+        setting_view(&settings, "schedule.startWhenAvailable", "错过后尽快补跑", "toggle", Vec::new(), "计划任务侧生效", false, None),
+        setting_view(&settings, "schedule.taskPrefix", "计划任务名前缀", "readonly", Vec::new(), "影响计划任务身份；请在配置件中修改", false, Some("已配置".into())),
+        setting_view(&settings, "schedule.comment", "调度备注", "readonly", Vec::new(), "可能含私人备注；只报是否配置", false, Some("已配置".into())),
+        setting_view(&settings, "schedule.times", "定时时刻", "readonly", Vec::new(), "真实时刻不送入页面；请用顶部「调度」按钮重注册", false,
+            Some(if matches!(get_path(&settings, "schedule.times"), Some(Value::Array(a)) if !a.is_empty()) { "已配置" } else { "未配置" }.to_string())),
+    ];
+    let mut paths = Vec::new();
+    for (key, label) in [
+        ("paths.maaDir", "MAA 目录"), ("paths.maaExe", "MAA 程序"), ("paths.maaConfig", "MAA 配置"),
+        ("paths.maaGuiLog", "MAA 界面日志"), ("paths.maaAsstLog", "MAA 助手日志"), ("paths.maaActivityCache", "MAA 活动缓存"),
+        ("paths.m9aDir", "M9A 目录"), ("paths.m9aExe", "M9A 程序"), ("paths.m9aAppSettings", "M9A 应用设置"),
+        ("paths.m9aInstancesDir", "M9A 实例目录"), ("paths.m9aActivityData", "M9A 活动数据"), ("paths.m9aLogDir", "M9A 日志目录"),
+        ("paths.m9aFrameworkLog", "M9A 框架日志"), ("paths.arknightsExe", "方舟程序"), ("paths.mumuDir", "MuMu 目录"),
+        ("paths.mumuManager", "MuMu 管理器"), ("paths.mumuAdb", "MuMu ADB"), ("runtime.pythonExe", "Python 程序"),
+    ] { paths.push(path_view(&settings, key, label)); }
+    paths.push(setting_view(&settings, "ark.windowTitlePattern", "方舟窗口匹配", "readonly", Vec::new(), "自由匹配文本只在核内使用", false, Some("已配置".into())));
+    paths.push(setting_view(&settings, "ark.activityApiUrl", "活动接口", "readonly", Vec::new(), "只显示协议与主机", false, Some(safe_url(&activity_url))));
+    paths.push(setting_view(&settings, "mumu.vmNameHint", "MuMu 名称提示", "readonly", Vec::new(), "只作匹配提示，不是实例身份", false, Some("已配置".into())));
+
+    Ok(json!({
+        "ok": true,
+        "settingsPresent": present,
+        "groups": [
+            {"id": "runtime", "label": "运行与监督", "hint": "多数开关在下一轮或下一进程生效", "items": runtime},
+            {"id": "runtime-ark", "label": "方舟与模拟器时限", "hint": "候选是面板预设，不是内核硬边界；当前合法整值会原样保留", "items": runtime_ark},
+            {"id": "runtime-supervisor", "label": "监督与等待", "hint": "监督干预次数整个会话共享；等待分钟不等于强制终止", "items": runtime_supervisor},
+            {"id": "ark", "label": "明日方舟", "hint": "计划、队列与补刷；星期按 1~7 保存", "items": ark},
+            {"id": "r1999", "label": "1999 / M9A", "hint": "实例候选来自本机 M9A 配置", "items": r1999},
+            {"id": "vision", "label": "视觉与知识库", "hint": "模型与密钥有独立安全边界", "items": vision},
+            {"id": "notify", "label": "通知", "hint": "Webhook 只报是否配置", "items": notify},
+            {"id": "schedule", "label": "调度", "hint": "改时刻必须重注册计划任务", "items": schedule},
+            {"id": "paths", "label": "路径与部署", "hint": "只报状态，不回传本机路径", "items": paths},
+        ],
+        "note": "只提交实际变化项；后端先校验旧值未变，再原位替换、备份并回读。缺键或类型异常保持未知，不自动补默认值。"
+    }))
 }
 
 fn maa_state(root: &Path, settings: &Value) -> Value {
@@ -1027,6 +1647,7 @@ fn instances_now(dir: &str, app: &Value, catalogs: &Value) -> (Vec<Value>, Optio
             "taskItems": task_items,
             "resource": resource,
             "controller": controller,
+            "currentController": ci(&v, "CurrentController").cloned().unwrap_or(Value::Null),
             "preset": s_ci(&v, "InstancePresetKey"),
             "keepEmptyTaskQueue": b_ci(&v, "KeepEmptyTaskQueue"),
             "resourceOptions": m9a_safe_nodes(ci(&v, "ResourceOptionItems").and_then(|x| ci(x, &resource)), &m9a_named_defs(catalogs, "resourceOptions", &resource)),
@@ -1197,32 +1818,43 @@ fn m9a_state(root: &Path, settings: &Value) -> Value {
         (Vec::new(), None)
     };
 
-    let version = match call(
-        root,
-        "read-m9a-install",
-        &json!({ "settings": { "paths": p } }),
-        60,
-    ) {
+    // 四枚子进程调用彼此独立（各起一次 panel-cs / MuMuManager），以前顺序跑要 ~1s；
+    // 放到并行 scope 里，墙钟时间 = 最慢的那一枚（约 mumu-state 的 270ms）。
+    let conn_body = current.as_ref().map(|c| {
+        let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let inst_path = inst_dir.join(format!("{id}.json"));
+        (c.get("name").cloned(), inst_path.to_string_lossy().to_string())
+    });
+    let (version, conn_pair, mumu_raw, vm_list) = std::thread::scope(|s| {
+        let th_ver = s.spawn(|| call(root, "read-m9a-install", &json!({ "settings": { "paths": p } }), 60));
+        let th_conn = s.spawn(|| match &conn_body {
+            Some((name, path)) => {
+                let body = json!({"instance": {"Name": name, "Path": path}});
+                call(root, "read-m9a-connection", &body, 60)
+            }
+            None => Ok(Value::Null),
+        });
+        let th_mumu = s.spawn(|| call(root, "mumu-state", &json!({}), 90));
+        let th_vm = s.spawn(|| mumu_vms(root, &p));
+        (
+            th_ver.join().unwrap_or_else(|_| Err("线程异常".to_string())),
+            th_conn.join().unwrap_or_else(|_| Err("线程异常".to_string())),
+            th_mumu.join().unwrap_or_else(|_| Err("线程异常".to_string())),
+            th_vm.join().unwrap_or_default(),
+        )
+    });
+    let version = match version {
         Ok(d) => json!({"current": d.get("Current").cloned().unwrap_or(json!("")),
                         "repo": d.get("Repo").cloned().unwrap_or(json!(""))}),
         Err(e) => json!({"error": e}),
     };
-
-    let (conn, conn_error) = match &current {
-        Some(c) => {
-            let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let inst_path = inst_dir.join(format!("{id}.json"));
-            let body = json!({"instance": {"Name": c.get("name"), "Path": inst_path.to_string_lossy() }});
-            match call(root, "read-m9a-connection", &body, 60) {
-                Ok(d) => (json!({"serial": d.get("Serial").cloned().unwrap_or(json!("")),
-                                 "name": d.get("Name").cloned().unwrap_or(json!(""))}), None),
-                Err(e) => (Value::Null, Some(e)),
-            }
-        }
-        None => (Value::Null, None),
+    let (conn, conn_error) = match conn_pair {
+        Ok(d) if d.is_null() => (Value::Null, None),
+        Ok(d) => (json!({"serial": d.get("Serial").cloned().unwrap_or(json!("")),
+                         "name": d.get("Name").cloned().unwrap_or(json!(""))}), None),
+        Err(e) => (Value::Null, Some(e)),
     };
-
-    let mut mumu = match call(root, "mumu-state", &json!({}), 90) {
+    let mut mumu = match mumu_raw {
         Ok(d) => json!({
             "available": d.get("Available").and_then(|x| x.as_bool()).unwrap_or(false),
             "android": d.get("AndroidStarted").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -1233,7 +1865,8 @@ fn m9a_state(root: &Path, settings: &Value) -> Value {
         Err(e) => json!({"available": false, "android": false, "process": false, "name": "", "index": "", "error": e}),
     };
     // 清单是独立只读旁路：管理器缺失、超时、非零退出或解析失败都只回空表，不影响上面的状态。
-    mumu["vms"] = json!(mumu_vms(root, &p));
+    if let Ok(mut cache) = VM_CHOICE_CACHE.lock() { *cache = Some(vm_list.clone()); }
+    mumu["vms"] = json!(vm_list);
 
     let re = ci(settings, "re1999").cloned().unwrap_or(json!({}));
     let map = ci(&re, "planToInstance").cloned().unwrap_or(json!({}));
@@ -1734,6 +2367,76 @@ fn m9a_controller_value(name: &str) -> Result<u32, String> {
     }
 }
 
+fn m9a_base<'a>(p: &'a serde_json::Map<String, Value>) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
+    match p.get("base") {
+        None => Ok(None),
+        Some(Value::Object(o)) => Ok(Some(o)),
+        Some(_) => Err("base 必须是对象".to_string()),
+    }
+}
+
+fn m9a_require_base<'a>(base: Option<&'a serde_json::Map<String, Value>>, field: &str) -> Result<&'a serde_json::Map<String, Value>, String> {
+    base.ok_or_else(|| format!("缺 base：修改 {field} 前必须带当前磁盘语义"))
+}
+
+fn m9a_base_string(base: &serde_json::Map<String, Value>, field: &str, current: &Value, current_key: &str) -> Result<(), String> {
+    let old = m9a_ci_key(base, field).and_then(|k| base.get(&k)).and_then(|x| x.as_str())
+        .ok_or_else(|| format!("base.{field} 必须是当前{field}字符串"))?;
+    let now = ci(current, current_key).and_then(|x| x.as_str())
+        .ok_or_else(|| format!("当前磁盘缺 {current_key}，拒绝修改"))?;
+    if !old.eq_ignore_ascii_case(now) {
+        return Err(format!("base.{field} 已过期：刷新后再改"));
+    }
+    Ok(())
+}
+
+fn m9a_base_current_tasks(base: &serde_json::Map<String, Value>, before: &Value) -> Result<(), String> {
+    let expected = m9a_ci_key(base, "currentTasks").and_then(|k| base.get(&k)).ok_or_else(|| "缺 base.currentTasks：任务选项必须绑定保存前队列".to_string())?;
+    let current = ci(before, "CurrentTasks").and_then(|x| x.as_array())
+        .ok_or_else(|| "当前磁盘缺 CurrentTasks 数组，拒绝修改任务选项或队列".to_string())?;
+    if expected.as_array() != Some(current) {
+        return Err("base.currentTasks 已过期或队列已重排：刷新后再改".to_string());
+    }
+    Ok(())
+}
+
+fn m9a_option_node<'a>(mut nodes: &'a [Value], path: &[String]) -> Option<&'a Value> {
+    let first = path.first()?;
+    let mut node = nodes.iter().find(|n| n.get("name").and_then(|x| x.as_str()) == Some(first.as_str()))?;
+    for name in &path[1..] {
+        nodes = node.get("sub_options")?.as_array()?;
+        node = nodes.iter().find(|n| n.get("name").and_then(|x| x.as_str()) == Some(name.as_str()))?;
+    }
+    Some(node)
+}
+
+fn m9a_before_option_node<'a>(before: &'a Value, source: &str, task: Option<usize>, path: &[String]) -> Result<Option<&'a Value>, String> {
+    match source {
+        "task" => {
+            let idx = task.ok_or_else(|| "任务选项缺 task 下标".to_string())?;
+            let current = ci(before, "CurrentTasks").and_then(|x| x.as_array())
+                .and_then(|a| a.get(idx)).and_then(|x| x.as_str())
+                .ok_or_else(|| "任务选项下标越界（保存前队列刚变过？）".to_string())?;
+            let (name, _) = m9a_history_parts(current).ok_or_else(|| "当前任务历史格式不认识".to_string())?;
+            let item = ci(before, "TaskItems").and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|it| it.get("name").and_then(|x| x.as_str()) == Some(&name)));
+            Ok(item.and_then(|it| it.get("option")).and_then(|x| x.as_array())
+                .and_then(|nodes| m9a_option_node(nodes, path)))
+        }
+        "resource" | "controller" => {
+            let scope_key = if source == "resource" { "Resource" } else { "CurrentControllerName" };
+            let root_key = if source == "resource" { "ResourceOptionItems" } else { "ControllerOptionItems" };
+            let scope = s_ci(before, scope_key);
+            if scope.is_empty() { return Err(format!("当前没有可编辑的{source}")); }
+            Ok(ci(before, root_key).and_then(|x| x.as_object()).and_then(|g| g.get(&scope))
+                .and_then(|x| x.as_array()).and_then(|nodes| m9a_option_node(nodes, path)))
+        }
+        "global" => Ok(ci(before, "GlobalOptionItems").and_then(|x| x.as_array())
+            .and_then(|nodes| m9a_option_node(nodes, path))),
+        _ => Err("选项来源只收 task/resource/controller/global".to_string()),
+    }
+}
+
 /// 纯函数：只接受已由前端限定的 patch；整份 before == after 才允许落盘。
 fn apply_m9a_instance_patch(
     text: &str,
@@ -1749,30 +2452,44 @@ fn apply_m9a_instance_patch(
         if name != expected_name { return Err("保存身份与当前实例名不一致：刷新后再编辑".to_string()); }
     }
     for k in p.keys() {
-        if !matches!(k.as_str(), "name" | "resource" | "controller" | "preset" | "currentTasks" | "optionEdits") {
+        if !matches!(k.as_str(), "name" | "resource" | "controller" | "preset" | "currentTasks" | "optionEdits" | "base") {
             return Err(format!("这个字段不归面板改：{k}"));
         }
     }
+    let base = m9a_base(p)?;
     let mut after = before.clone();
     let mut changed: Vec<String> = Vec::new();
     let old_current = strs(ci(&before, "CurrentTasks"));
 
     if let Some(v) = p.get("resource") {
         let name = v.as_str().ok_or_else(|| "资源只收候选名".to_string())?;
-        let ok = catalogs.get("resources").and_then(|x| x.as_array()).map(|a| a.iter().any(|r| r.get("name").and_then(|x| x.as_str()) == Some(name))).unwrap_or(false);
-        if !ok { return Err(format!("资源候选里没有 {name}")); }
-        m9a_set_key(after.as_object_mut().unwrap(), "Resource", json!(name))?;
-        changed.push("Resource".to_string());
+        if name != s_ci(&before, "Resource") {
+            let required = m9a_require_base(base, "resource")?;
+            m9a_base_string(required, "resource", &before, "Resource")?;
+            let ok = catalogs.get("resources").and_then(|x| x.as_array()).map(|a| a.iter().any(|r| r.get("name").and_then(|x| x.as_str()) == Some(name))).unwrap_or(false);
+            if !ok { return Err(format!("资源候选里没有 {name}")); }
+            m9a_set_key(after.as_object_mut().unwrap(), "Resource", json!(name))?;
+            changed.push("Resource".to_string());
+        }
     }
     if let Some(v) = p.get("controller") {
         let name = v.as_str().ok_or_else(|| "控制器只收候选名".to_string())?;
-        let ok = catalogs.get("controllers").and_then(|x| x.as_array()).map(|a| a.iter().any(|c| c.as_str() == Some(name))).unwrap_or(false);
-        if !ok { return Err(format!("控制器候选里没有 {name}")); }
         let num = m9a_controller_value(name)?;
-        let obj = after.as_object_mut().unwrap();
-        m9a_set_key(obj, "CurrentControllerName", json!(name))?;
-        m9a_set_key(obj, "CurrentController", json!(num))?;
-        changed.extend(["CurrentControllerName".to_string(), "CurrentController".to_string()]);
+        if name != s_ci(&before, "CurrentControllerName")
+            || ci(&before, "CurrentController").and_then(|x| x.as_u64()) != Some(u64::from(num)) {
+            let required = m9a_require_base(base, "controller")?;
+            m9a_base_string(required, "controller", &before, "CurrentControllerName")?;
+            if m9a_ci_key(required, "currentController").and_then(|k| required.get(&k)).and_then(|x| x.as_u64())
+                != ci(&before, "CurrentController").and_then(|x| x.as_u64()) {
+                return Err("base.currentController 已过期：刷新后再改".to_string());
+            }
+            let ok = catalogs.get("controllers").and_then(|x| x.as_array()).map(|a| a.iter().any(|c| c.as_str() == Some(name))).unwrap_or(false);
+            if !ok { return Err(format!("控制器候选里没有 {name}")); }
+            let obj = after.as_object_mut().unwrap();
+            m9a_set_key(obj, "CurrentControllerName", json!(name))?;
+            m9a_set_key(obj, "CurrentController", json!(num))?;
+            changed.extend(["CurrentControllerName".to_string(), "CurrentController".to_string()]);
+        }
     }
     let resource = s_ci(&after, "Resource");
     let controller = s_ci(&after, "CurrentControllerName");
@@ -1786,15 +2503,19 @@ fn apply_m9a_instance_patch(
     }
     if let Some(v) = p.get("preset") {
         let name = v.as_str().ok_or_else(|| "预设只收候选名".to_string())?;
-        if !name.is_empty() {
-            let ok = catalogs.get("presets").and_then(|x| x.as_array()).map(|a| a.iter().any(|x| x.get("name").and_then(|n| n.as_str()) == Some(name))).unwrap_or(false);
-            if !ok { return Err(format!("预设候选里没有 {name}")); }
+        if name != s_ci(&before, "InstancePresetKey") {
+            let required = m9a_require_base(base, "preset")?;
+            m9a_base_string(required, "preset", &before, "InstancePresetKey")?;
+            if !name.is_empty() {
+                let ok = catalogs.get("presets").and_then(|x| x.as_array()).map(|a| a.iter().any(|x| x.get("name").and_then(|n| n.as_str()) == Some(name))).unwrap_or(false);
+                if !ok { return Err(format!("预设候选里没有 {name}")); }
+            }
+            m9a_set_key(after.as_object_mut().unwrap(), "InstancePresetKey", json!(name))?;
+            changed.push("InstancePresetKey".to_string());
         }
-        m9a_set_key(after.as_object_mut().unwrap(), "InstancePresetKey", json!(name))?;
-        changed.push("InstancePresetKey".to_string());
     }
 
-    let current = if let Some(v) = p.get("currentTasks") {
+    if let Some(v) = p.get("currentTasks") {
         let arr = v.as_array().ok_or_else(|| "任务队列只收字符串数组".to_string())?;
         if arr.len() > 512 { return Err("任务队列最多 512 项".to_string()); }
         let mut out: Vec<String> = Vec::new();
@@ -1813,21 +2534,32 @@ fn apply_m9a_instance_patch(
                 return Err(format!("目录里没有这个任务：{}{}", parts.0, if parts.1.is_empty() { "" } else { " / " }));
             }
         }
-        let obj = after.as_object_mut().unwrap();
-        m9a_set_key(obj, "CurrentTasks", Value::Array(out.iter().map(|s| json!(s)).collect()))?;
         let known: Vec<String> = catalogs.get("tasks").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|t| t.get("name").and_then(|x| x.as_str()).map(String::from)).collect()).unwrap_or_default();
         let mut deleted = strs(ci(&before, "DeletedTaskNames"));
         deleted.retain(|n| !known.iter().any(|k| k == n));
         for n in &known { if !selected_names.iter().any(|s| s == n) && !deleted.iter().any(|d| d == n) { deleted.push(n.clone()); } }
-        m9a_set_key(obj, "DeletedTaskNames", json!(deleted))?;
         let mut missing = ci(&before, "MissingTaskSessions").and_then(|x| x.as_object()).cloned().unwrap_or_default();
         let victims: Vec<String> = missing.keys().filter(|k| known.iter().any(|n| n == *k)).cloned().collect();
         for k in victims { missing.remove(&k); }
-        m9a_set_key(obj, "MissingTaskSessions", Value::Object(missing))?;
-        m9a_set_key(obj, "KeepEmptyTaskQueue", json!(out.is_empty()))?;
-        changed.extend(["CurrentTasks".to_string(), "DeletedTaskNames".to_string(), "MissingTaskSessions".to_string(), "KeepEmptyTaskQueue".to_string()]);
-        out
-    } else { old_current.clone() };
+        let new_current = Value::Array(out.iter().map(|s| json!(s)).collect());
+        let new_deleted = json!(deleted);
+        let new_missing = Value::Object(missing);
+        let new_keep = json!(out.is_empty());
+        let queue_changed = ci(&before, "CurrentTasks") != Some(&new_current)
+            || ci(&before, "DeletedTaskNames") != Some(&new_deleted)
+            || ci(&before, "MissingTaskSessions") != Some(&new_missing)
+            || ci(&before, "KeepEmptyTaskQueue") != Some(&new_keep);
+        if queue_changed {
+            let required = m9a_require_base(base, "currentTasks")?;
+            m9a_base_current_tasks(required, &before)?;
+            let obj = after.as_object_mut().unwrap();
+            m9a_set_key(obj, "CurrentTasks", new_current)?;
+            m9a_set_key(obj, "DeletedTaskNames", new_deleted)?;
+            m9a_set_key(obj, "MissingTaskSessions", new_missing)?;
+            m9a_set_key(obj, "KeepEmptyTaskQueue", new_keep)?;
+            changed.extend(["CurrentTasks".to_string(), "DeletedTaskNames".to_string(), "MissingTaskSessions".to_string(), "KeepEmptyTaskQueue".to_string()]);
+        }
+    }
 
     if let Some(v) = p.get("optionEdits") {
         let edits = v.as_array().ok_or_else(|| "选项改动只收数组".to_string())?;
@@ -1837,12 +2569,38 @@ fn apply_m9a_instance_patch(
             let path: Vec<String> = e.get("path").and_then(|x| x.as_array()).ok_or_else(|| "选项改动缺 path".to_string())?
                 .iter().map(|x| x.as_str().map(String::from).ok_or_else(|| "选项路径只能放文本".to_string())).collect::<Result<_, _>>()?;
             if path.is_empty() || path.len() > 16 { return Err("选项路径层数不合法".to_string()); }
+            let required = m9a_require_base(base, "optionEdits")?;
+            let task = if source == "task" {
+                Some(e.get("task").and_then(|x| x.as_u64()).ok_or_else(|| "任务选项缺 task 下标".to_string())? as usize)
+            } else { None };
+            match source {
+                "task" => m9a_base_current_tasks(required, &before)?,
+                "resource" => m9a_base_string(required, "resource", &before, "Resource")?,
+                "controller" => {
+                    m9a_base_string(required, "controller", &before, "CurrentControllerName")?;
+                    if m9a_ci_key(required, "currentController").and_then(|k| required.get(&k)).and_then(|x| x.as_u64())
+                        != ci(&before, "CurrentController").and_then(|x| x.as_u64()) {
+                        return Err("base.currentController 已过期：刷新后再改".to_string());
+                    }
+                }
+                "global" => {}
+                _ => return Err("选项来源只收 task/resource/controller/global".to_string()),
+            }
+            let node_base = e.get("base").ok_or_else(|| "选项改动缺 base".to_string())?;
+            if !matches!(node_base, Value::Object(_) | Value::Null) {
+                return Err("选项 base 必须是对象或 null".to_string());
+            }
+            let old_node = m9a_before_option_node(&before, source, task, &path)?.unwrap_or(&Value::Null);
+            if old_node != node_base {
+                return Err(format!("{source}:{} 的 base 已过期：刷新后再改", path.join(".")));
+            }
             let one = e.get("selected_case");
             let many = e.get("selected_cases");
             match source {
                 "task" => {
-                    let idx = e.get("task").and_then(|x| x.as_u64()).ok_or_else(|| "任务选项缺 task 下标".to_string())? as usize;
-                    let key = current.get(idx).ok_or_else(|| "任务选项下标越界（队列刚变过？）")?;
+                    let idx = task.unwrap();
+                    // 下标始终按保存前队列定位，不能跟随本次 currentTasks 重排。
+                    let key = old_current.get(idx).ok_or_else(|| "任务选项下标越界（保存前队列刚变过？）")?;
                     let (name, _) = m9a_history_parts(key).ok_or_else(|| "当前任务历史格式不认识".to_string())?;
                     let defs = m9a_task_defs(catalogs, &name);
                     let mut items = ci(&after, "TaskItems").and_then(|x| x.as_array()).cloned().unwrap_or_default();
@@ -1857,13 +2615,13 @@ fn apply_m9a_instance_patch(
                 }
                 "resource" | "controller" => {
                     let root_key = if source == "resource" { "ResourceOptionItems" } else { "ControllerOptionItems" };
-                    let scope = if source == "resource" { &resource } else { &controller };
+                    let scope = if source == "resource" { s_ci(&before, "Resource") } else { s_ci(&before, "CurrentControllerName") };
                     if scope.is_empty() { return Err(format!("当前没有可编辑的{}", source)); }
-                    let defs = m9a_named_defs(catalogs, if source == "resource" { "resourceOptions" } else { "controllerOptions" }, scope);
+                    let defs = m9a_named_defs(catalogs, if source == "resource" { "resourceOptions" } else { "controllerOptions" }, &scope);
                     let mut groups = ci(&after, root_key).and_then(|x| x.as_object()).cloned().unwrap_or_default();
-                    let mut nodes = groups.get(scope).and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let mut nodes = groups.get(&scope).and_then(|x| x.as_array()).cloned().unwrap_or_default();
                     m9a_apply_option_path(&mut nodes, &defs, &path, one, many)?;
-                    groups.insert(scope.clone(), Value::Array(nodes));
+                    groups.insert(scope, Value::Array(nodes));
                     m9a_set_key(after.as_object_mut().unwrap(), root_key, Value::Object(groups))?;
                 }
                 "global" => {
@@ -1930,21 +2688,17 @@ pub fn m9a_save_instance(id: String, name: String, patch: Value) -> Result<Value
     let text = std::str::from_utf8(body).map_err(|_| "实例配置不是 UTF-8".to_string())?.to_string();
     let catalogs = m9a_catalogs(&dir);
     let (out, changed) = apply_m9a_instance_patch(&text, &name, &patch, &catalogs)?;
-    if changed.is_empty() { return Ok(json!({"ok": true, "changed": [], "note": "跟文件里一致，没写盘"})); }
+    if changed.is_empty() { return Ok(json!({"ok": true, "changed": [], "backupCreated": false, "note": "跟文件里一致，没写盘"})); }
 
-    let backup = backup(&root, &path).ok_or_else(|| "写前备份失败：拒绝改写实例配置".to_string())?;
+    backup(&root, &path).ok_or_else(|| "写前备份失败：拒绝改写实例配置".to_string())?;
     let mut bytes = Vec::new();
     if had_bom { bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]); }
     bytes.extend_from_slice(out.as_bytes());
     fs::write(&path, &bytes).map_err(|e| scrub(&format!("写实例配置失败：{e}")))?;
     let verify_raw = fs::read(&path).map_err(|e| scrub(&format!("写后回读失败：{e}")))?;
-    let verify_body = if verify_raw.starts_with(&[0xEF, 0xBB, 0xBF]) { &verify_raw[3..] } else { &verify_raw[..] };
-    let verify: Value = serde_json::from_slice(verify_body).map_err(|e| format!("写后配置解析失败：{e}"))?;
     let expected: Value = serde_json::from_str(&out).map_err(|e| format!("写后预期解析失败：{e}"))?;
-    if verify != expected || verify_raw != bytes {
-        return Err("写盘后回读不一致：请从 backups/ 恢复上一份，并把改动交给 M9A 手动做".to_string());
-    }
-    Ok(json!({"ok": true, "changed": changed, "backup": backup,
+    verify_config_bytes(&verify_raw, &bytes, &expected, "M9A")?;
+    Ok(json!({"ok": true, "changed": changed, "backupCreated": true,
         "note": "已原位写入实例配置（任务队列四字段同步；只动白名单值，已回读对平）"}))
 }
 
@@ -2059,6 +2813,8 @@ enum Kind {
     Int,
     Str,
     StrList,
+    WeekPlan,
+    FarmTargets,
 }
 
 struct Spec {
@@ -2077,22 +2833,52 @@ fn spec_for(path: &str) -> Option<Spec> {
         "ark.disableQueues" => ("ark", None, "disableQueues", StrList),
         "ark.farmAppend" => ("ark", None, "farmAppend", Bool),
         "ark.farmMaxTimesPerRound" => ("ark", None, "farmMaxTimesPerRound", Int),
+        "ark.planByWeekday" => ("ark", None, "planByWeekday", WeekPlan),
+        "ark.farmTargets" => ("ark", None, "farmTargets", FarmTargets),
+        "ark.activityCacheMaxHours" => ("ark", None, "activityCacheMaxHours", Int),
+        "ark.eventRequiresAck" => ("ark", None, "eventRequiresAck", Bool),
         "ark.alsoEnableMainFight" => ("ark", None, "alsoEnableMainFight", Bool),
+        "ark.shopDoneStopsEvent" => ("ark", None, "shopDoneStopsEvent", Bool),
         "runtime.retryOnce" => ("runtime", None, "retryOnce", Bool),
+        "runtime.blockSleep" => ("runtime", None, "blockSleep", Bool),
+        "runtime.keepScreenOn" => ("runtime", None, "keepScreenOn", Bool),
+        "runtime.arkRequiresElevation" => ("runtime", None, "arkRequiresElevation", Bool),
+        "runtime.launchArkFromHelper" => ("runtime", None, "launchArkFromHelper", Bool),
+        "runtime.quitAssistantAfter" => ("runtime", None, "quitAssistantAfter", Bool),
+        "runtime.closeArknightsAfter" => ("runtime", None, "closeArknightsAfter", Bool),
+        "runtime.closeEmulatorAfter" => ("runtime", None, "closeEmulatorAfter", Bool),
+        "runtime.takeOverAssistant" => ("runtime", None, "takeOverAssistant", Bool),
+        "runtime.m9aCliArgs" => ("runtime", None, "m9aCliArgs", Bool),
+        "runtime.m9aForceStart" => ("runtime", None, "m9aForceStart", Bool),
+        "runtime.m9aInstanceArg" => ("runtime", None, "m9aInstanceArg", Str),
         "runtime.arkVisionRescue" => ("runtime", None, "arkVisionRescue", Bool),
         "runtime.mumuVisionRescue" => ("runtime", None, "mumuVisionRescue", Bool),
         "runtime.visionAllowReward" => ("runtime", None, "visionAllowReward", Bool),
         "runtime.supervisor" => ("runtime", None, "supervisor", Bool),
-        "runtime.keepScreenOn" => ("runtime", None, "keepScreenOn", Bool),
+        "runtime.rustEnabled" => ("runtime", None, "rustEnabled", Bool),
+        "runtime.kbAgentGame" => ("runtime", None, "kbAgentGame", Str),
         "notify.toast" => ("notify", None, "toast", Bool),
+        "notify.writeHistory" => ("notify", None, "writeHistory", Bool),
+        "schedule.startWhenAvailable" => ("schedule", None, "startWhenAvailable", Bool),
         "runtime.abortOnMaaStallWarning" => ("runtime", None, "abortOnMaaStallWarning", Bool),
-        "runtime.quitAssistantAfter" => ("runtime", None, "quitAssistantAfter", Bool),
-        "runtime.closeArknightsAfter" => ("runtime", None, "closeArknightsAfter", Bool),
-        "runtime.launchArkFromHelper" => ("runtime", None, "launchArkFromHelper", Bool),
-        "runtime.m9aCliArgs" => ("runtime", None, "m9aCliArgs", Bool),
-        "runtime.m9aForceStart" => ("runtime", None, "m9aForceStart", Bool),
-        "runtime.closeEmulatorAfter" => ("runtime", None, "closeEmulatorAfter", Bool),
-        "runtime.takeOverAssistant" => ("runtime", None, "takeOverAssistant", Bool),
+        "runtime.arkLauncherMaxChecks" => ("runtime", None, "arkLauncherMaxChecks", Int),
+        "runtime.visionMaxRescue" => ("runtime", None, "visionMaxRescue", Int),
+        "runtime.supervisorMaxInterventions" => ("runtime", None, "supervisorMaxInterventions", Int),
+        "runtime.arkWindowTimeoutSeconds" => ("runtime", None, "arkWindowTimeoutSeconds", Int),
+        "runtime.arkWarmupSeconds" => ("runtime", None, "arkWarmupSeconds", Int),
+        "runtime.arkUpdateWaitSeconds" => ("runtime", None, "arkUpdateWaitSeconds", Int),
+        "runtime.mumuBootTimeoutSeconds" => ("runtime", None, "mumuBootTimeoutSeconds", Int),
+        "runtime.visionTimeoutSeconds" => ("runtime", None, "visionTimeoutSeconds", Int),
+        "runtime.idleConfirmSeconds" => ("runtime", None, "idleConfirmSeconds", Int),
+        "runtime.supervisorIntervalSeconds" => ("runtime", None, "supervisorIntervalSeconds", Int),
+        "runtime.arkStartTimeoutMinutes" => ("runtime", None, "arkStartTimeoutMinutes", Int),
+        "runtime.r1999StartTimeoutMinutes" => ("runtime", None, "r1999StartTimeoutMinutes", Int),
+        "runtime.arkTimeoutMinutes" => ("runtime", None, "arkTimeoutMinutes", Int),
+        "runtime.r1999TimeoutMinutes" => ("runtime", None, "r1999TimeoutMinutes", Int),
+        "runtime.stallTimeoutMinutes" => ("runtime", None, "stallTimeoutMinutes", Int),
+        "runtime.taskWaitMinutes" => ("runtime", None, "taskWaitMinutes", Int),
+        "runtime.supervisorQuietMinutes" => ("runtime", None, "supervisorQuietMinutes", Int),
+        "runtime.kbAgentGames" => ("runtime", None, "kbAgentGames", StrList),
         "re1999.mainStoryRequiresAck" => ("re1999", None, "mainStoryRequiresAck", Bool),
         "re1999.shopDoneStopsEvent" => ("re1999", None, "shopDoneStopsEvent", Bool),
         "re1999.planToInstance.idle" => ("re1999", Some("planToInstance"), "idle", Str),
@@ -2107,13 +2893,7 @@ fn spec_for(path: &str) -> Option<Spec> {
 fn coerce(kind: Kind, v: &Value) -> Result<Value, String> {
     match kind {
         Kind::Bool => v.as_bool().map(Value::Bool).ok_or_else(|| "只收 true/false".to_string()),
-        Kind::Int => {
-            let n = v.as_i64().ok_or_else(|| "只收整数".to_string())?;
-            if !(1..=30).contains(&n) {
-                return Err("数值超出范围（1~30）".to_string());
-            }
-            Ok(json!(n))
-        }
+        Kind::Int => v.as_i64().map(|n| json!(n)).ok_or_else(|| "只收整数".to_string()),
         Kind::Str => {
             let s = v.as_str().ok_or_else(|| "只收字符串".to_string())?;
             if s.chars().count() > 120 || s.chars().any(|c| c.is_control()) {
@@ -2140,14 +2920,24 @@ fn coerce(kind: Kind, v: &Value) -> Result<Value, String> {
             }
             Ok(Value::Array(out))
         }
+        Kind::WeekPlan | Kind::FarmTargets => Err("结构化配置必须带原值校验".to_string()),
     }
 }
 
 fn coerce_plan_value(key: &str, kind: Kind, current: &Value, input: &Value) -> Result<Value, String> {
-    if key == "ark.farmMaxTimesPerRound" {
-        let old = current.as_i64().ok_or_else(|| "settings.json 里 ark.farmMaxTimesPerRound 不是整数；面板不猜默认值，也不覆盖".to_string())?;
-        // 旧 0 只允许原样保留；内核实际按 1 次，不补刷应关闭 farmAppend。
-        if input.as_i64() == Some(0) && old == 0 { return Ok(json!(0)); }
+    if !kind_known(kind, current) {
+        return Err("原值类型不合法；面板不猜默认值，也不覆盖".to_string());
+    }
+    if kind == Kind::WeekPlan { return coerce_week_plan(current, input); }
+    if kind == Kind::FarmTargets { return coerce_farm_targets(current, input); }
+    if kind == Kind::Int {
+        let n = input.as_i64().ok_or_else(|| "只收整数".to_string())?;
+        let allowed = if key == "ark.farmMaxTimesPerRound" {
+            (1..=30).contains(&n) || (n == 0 && current.as_i64() == Some(0))
+        } else {
+            int_presets(key).contains(&n) || (current.as_i64() == Some(n) && !int_presets(key).is_empty())
+        };
+        if !allowed { return Err("不在面板预设中；旧值未变时可原样保留".to_string()); }
     }
     coerce(kind, input)
 }
@@ -2309,33 +3099,39 @@ fn line_indent(text: &str, pos: usize) -> String {
 }
 
 fn format_value(v: &Value, original: &str, indent: &str) -> String {
-    match v {
-        Value::Array(a) if original.contains('\n') => {
-            if a.is_empty() {
-                return "[]".to_string();
+    fn pretty(v: &Value, indent: &str, depth: usize, nl: &str) -> String {
+        let pad = format!("{indent}{}", "  ".repeat(depth));
+        let child = format!("{indent}{}", "  ".repeat(depth + 1));
+        match v {
+            Value::Array(a) if !a.is_empty() => {
+                let body = a.iter().map(|x| format!("{child}{}", pretty(x, indent, depth + 1, nl)))
+                    .collect::<Vec<_>>().join(&format!(",{nl}"));
+                format!("[{nl}{body}{nl}{pad}]")
             }
-            // 行尾跟着原文件走：CRLF 文件里塞进裸 LF 会让整份文件行尾混掉。
-            let nl = if original.contains("\r\n") { "\r\n" } else { "\n" };
-            let item_indent = format!("{indent}  ");
-            let mut s = String::from("[");
-            s.push_str(nl);
-            for (n, item) in a.iter().enumerate() {
-                s.push_str(&item_indent);
-                s.push_str(&serde_json::to_string(item).unwrap_or_default());
-                if n + 1 < a.len() {
-                    s.push(',');
-                }
-                s.push_str(nl);
+            Value::Object(o) if !o.is_empty() => {
+                let body = o.iter().map(|(k, x)| format!("{child}{}: {}", serde_json::to_string(k).unwrap_or_default(), pretty(x, indent, depth + 1, nl)))
+                    .collect::<Vec<_>>().join(&format!(",{nl}"));
+                format!("{{{nl}{body}{nl}{pad}}}")
             }
-            s.push_str(indent);
-            s.push(']');
-            s
+            _ => serde_json::to_string(v).unwrap_or_default(),
         }
-        _ => serde_json::to_string(v).unwrap_or_default(),
     }
+    if original.contains('\n') && matches!(v, Value::Array(_) | Value::Object(_)) {
+        let nl = if original.contains("\r\n") { "\r\n" } else { "\n" };
+        return pretty(v, indent, 0, nl);
+    }
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+fn require_save_bases(edits: &[Value]) -> Result<(), String> {
+    if edits.iter().any(|e| !e.as_object().map(|o| o.contains_key("base")).unwrap_or(false)) {
+        return Err("改动项缺 base 原值；面板不敢覆盖并发修改".to_string());
+    }
+    Ok(())
 }
 
 pub fn save_plan(edits: Vec<Value>) -> Result<Value, String> {
+    require_save_bases(&edits)?;
     let _write_guard = write_lock(&SETTINGS_WRITE_LOCK)?;
     save_plan_locked(&root()?, edits)
 }
@@ -2354,6 +3150,7 @@ fn save_plan_locked(root: &Path, edits: Vec<Value>) -> Result<Value, String> {
         .to_string();
     let before: Value = serde_json::from_str(&text).map_err(|e| format!("settings.json 解析失败：{e}"))?;
 
+    if edits.len() > 64 { return Err("一次最多保存 64 项".to_string()); }
     let mut after = before.clone();
     let mut plans: Vec<(usize, usize, String, String)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -2371,11 +3168,26 @@ fn save_plan_locked(root: &Path, edits: Vec<Value>) -> Result<Value, String> {
         let current = get_path(&before, &key).ok_or_else(|| {
             format!("settings.json 里没有 {key} 这一项（老配置？跑 setup.ps1 或手动补一行再回来）")
         })?;
+        if let Some(base) = e.get("base") {
+            if base != current {
+                return Err(format!("{key} 已被其他操作修改；请重新打开完整设置后再保存"));
+            }
+        }
+        if !kind_known(spec.kind, current) {
+            return Err(format!("settings.json 里 {key} 类型不合法；面板不猜默认值，也不覆盖"));
+        }
         let input = e.get("value").unwrap_or(&Value::Null);
         let val = coerce_plan_value(&key, spec.kind, current, input)
             .map_err(|m| format!("{key}：{m}"))?;
-        if spec.kind == Kind::Bool && !current.is_boolean() {
-            return Err(format!("settings.json 里 {key} 不是布尔值；面板不猜默认值，也不覆盖"));
+        if val == *current { continue; }
+        if key == "ark.defaultStage" {
+            let empty = val.as_str().map(|s| {
+                !s.split([',', '，', '、', ';', '；', ' ', '\t'])
+                    .any(|stage| !stage.trim().is_empty())
+            }).unwrap_or(false);
+            if empty {
+                return Err("ark.defaultStage 至少留一关；没有星期计划覆盖时，空默认关卡会让方舟执行中止".to_string());
+            }
         }
         set_path(&mut after, &key, val.clone())?;
         let (vs, ve) = value_span(&text, &spec)
@@ -2528,6 +3340,19 @@ mod selftest {
     }
 
     #[test]
+    fn public_save_requires_every_base_but_allows_explicit_null() {
+        let missing = vec![json!({"key":"runtime.retryOnce","value":false})];
+        assert!(require_save_bases(&missing).unwrap_err().contains("缺 base"));
+        let explicit = vec![json!({"key":"runtime.retryOnce","value":false,"base":null})];
+        assert!(require_save_bases(&explicit).is_ok());
+        let mixed = vec![
+            json!({"key":"runtime.retryOnce","value":false,"base":true}),
+            json!({"key":"notify.toast","value":false}),
+        ];
+        assert!(require_save_bases(&mixed).is_err());
+    }
+
+    #[test]
     fn runtime_flags_never_guess_missing_or_wrong_types() {
         let v = runtime_flags(&json!({
             "runtime": {"retryOnce": true, "supervisor": null, "keepScreenOn": "true"},
@@ -2601,10 +3426,7 @@ mod selftest {
         assert!(coerce(Kind::Bool, &json!(true)).is_ok());
         assert!(coerce(Kind::Bool, &json!("true")).is_err());
         assert!(coerce(Kind::Int, &json!(12)).is_ok());
-        assert!(coerce(Kind::Int, &json!(30)).is_ok());
-        assert!(coerce(Kind::Int, &json!(0)).is_err());
-        assert!(coerce(Kind::Int, &json!(31)).is_err());
-        assert!(coerce(Kind::Int, &json!(-1)).is_err());
+        assert!(coerce(Kind::Int, &json!("12")).is_err());
         assert!(coerce(Kind::StrList, &json!(["A", " B ", ""])).unwrap() == json!(["A", "B"]));
         assert!(coerce(Kind::Str, &json!("x\u{0}y")).is_err());
     }
@@ -2619,6 +3441,210 @@ mod selftest {
         assert!(coerce_plan_value("ark.farmMaxTimesPerRound", Kind::Int, &json!(12), &json!(0)).is_err());
         assert!(coerce_plan_value("ark.farmMaxTimesPerRound", Kind::Int, &json!(12), &json!(31)).is_err());
         assert!(coerce_plan_value("ark.farmMaxTimesPerRound", Kind::Int, &json!("12"), &json!(12)).is_err());
+    }
+
+    #[test]
+    fn structured_settings_validate_and_preserve_legacy_shape() {
+        let week = json!({"1":"CE-5","7":"LS-5","0":{"legacy":true}});
+        assert!(coerce_week_plan(&week, &json!({"1":"AP-5","7":"LS-5","0":{"legacy":true}})).is_ok());
+        assert!(coerce_week_plan(&week, &json!({"1":"AP-5","7":"LS-5","0":null})).is_err());
+        assert!(coerce_plan_value("ark.planByWeekday", Kind::WeekPlan, &week, &json!({"0":"CE-5"})).is_err());
+
+        let old = json!([
+            "旧材料=10@CE-5,AP-5",
+            {"name":"新材料","count":"20","stages":"CE-5;AP-5","note":{"keep":true}},
+            {"item":"第三材料","target":0,"count":30,"stages":["CE-5"]}
+        ]);
+        let input = json!([
+            {"index":0,"item":"旧材料","target":12,"stages":["CE-5","AP-5"]},
+            {"index":1,"item":"新材料","target":25,"stages":["CE-5","AP-5"]},
+            {"index":2,"item":"第三材料","target":35,"stages":["CE-5"]},
+            {"index":3,"item":"追加材料","target":40,"stages":[]}
+        ]);
+        let out = coerce_farm_targets(&old, &input).unwrap();
+        assert_eq!(out[0], json!("旧材料=12@CE-5,AP-5"));
+        assert_eq!(out[1]["name"], json!("新材料"));
+        assert_eq!(out[1]["count"], json!(25));
+        assert_eq!(out[1]["stages"], json!("CE-5,AP-5"));
+        assert_eq!(out[1]["note"], json!({"keep":true}));
+        assert_eq!(out[2]["target"], json!(35));
+        assert_eq!(out[2]["count"], json!(30));
+        assert_eq!(out[3], json!({"item":"追加材料","target":40,"stages":[]}));
+        assert!(coerce_farm_targets(&old, &json!([input[1].clone(), input[0].clone()])).is_err());
+        assert!(coerce_farm_targets(&old, &json!([input[0].clone(), input[2].clone()])).is_err());
+
+        let legacy = json!([{"item":"旧目标","target":"非数字","count":30,"note":{"keep":true}}]);
+        let out = coerce_farm_targets(&legacy, &json!([
+            {"index":0,"item":"旧目标","target":31,"stages":[]}
+        ])).unwrap();
+        assert_eq!(out[0]["target"], json!("非数字"));
+        assert_eq!(out[0]["count"], json!(31));
+        assert_eq!(out[0]["note"], json!({"keep":true}));
+    }
+
+    fn synthetic_root(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("gdops-settings-{tag}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(p.join("config")).unwrap();
+        p
+    }
+
+    fn put_synthetic(root: &Path, text: &str, bom: bool, crlf: bool) -> Vec<u8> {
+        let normalized = if crlf { text.replace('\n', "\r\n") } else { text.to_string() };
+        let mut bytes = if bom { vec![0xEF, 0xBB, 0xBF] } else { Vec::new() };
+        bytes.extend_from_slice(normalized.as_bytes());
+        fs::write(settings_path(root), &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn synthetic_save_is_in_place_and_keeps_bom_and_line_endings() {
+        for (bom, crlf) in [(false, false), (false, true), (true, false), (true, true)] {
+            let root = synthetic_root("format");
+            let original = put_synthetic(&root, &fixture(), bom, crlf);
+            let r = save_plan_locked(&root, vec![
+                json!({"key":"ark.defaultStage","value":"LS-5","base":"CE-5"}),
+                json!({"key":"runtime.quitAssistantAfter","value":false,"base":true}),
+            ]).unwrap();
+            assert_eq!(r["ok"], json!(true));
+            let written = fs::read(settings_path(&root)).unwrap();
+            assert_eq!(written.starts_with(&[0xEF, 0xBB, 0xBF]), bom);
+            let body = if bom { &written[3..] } else { &written[..] };
+            assert_eq!(body.windows(2).any(|w| w == b"\r\n"), crlf);
+            if crlf {
+                let text = std::str::from_utf8(body).unwrap();
+                assert!(!text.replace("\r\n", "").contains('\n'));
+            } else {
+                assert!(!body.windows(2).any(|w| w == b"\r\n"));
+            }
+            let parsed: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(parsed["ark"]["defaultStage"], json!("LS-5"));
+            assert_eq!(parsed["_readme"], json!({"keep":"原样"}));
+            let backups: Vec<_> = fs::read_dir(root.join("backups")).unwrap().flatten().collect();
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read(backups[0].path()).unwrap(), original);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn synthetic_save_rejects_bad_batch_without_write_or_backup() {
+        let root = synthetic_root("atomic");
+        let original = put_synthetic(&root, &fixture(), false, false);
+        let bad = save_plan_locked(&root, vec![
+            json!({"key":"ark.defaultStage","value":"LS-5","base":"CE-5"}),
+            json!({"key":"runtime.quitAssistantAfter","value":"false","base":true}),
+        ]).unwrap_err();
+        assert!(bad.contains("runtime.quitAssistantAfter"));
+        assert_eq!(fs::read(settings_path(&root)).unwrap(), original);
+        assert!(!root.join("backups").exists());
+
+        let stale = save_plan_locked(&root, vec![
+            json!({"key":"ark.defaultStage","value":"LS-5","base":"旧值"}),
+        ]).unwrap_err();
+        assert!(stale.contains("已被其他操作修改"));
+        let duplicate = save_plan_locked(&root, vec![
+            json!({"key":"ark.defaultStage","value":"LS-5"}),
+            json!({"key":"ark.defaultStage","value":"AP-5"}),
+        ]).unwrap_err();
+        assert!(duplicate.contains("出现两次"));
+        let missing = save_plan_locked(&root, vec![
+            json!({"key":"ark.notInFixture","value":true}),
+        ]).unwrap_err();
+        assert!(missing.contains("面板不改这个键"));
+        assert_eq!(fs::read(settings_path(&root)).unwrap(), original);
+        assert!(!root.join("backups").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // 右栏 8 开关（7 个 runtime.* + notify.toast）整体往返：一次批量翻转全部 → 盘上值/i回读一致 → 其余键原样；
+    // 缺键/类型不对在 runtime_flags 里必须是 Null（不猜默认），且 save_plan_locked 拒绝写缺键项。
+    #[test]
+    fn runtime_switches_roundtrip_and_keep_unknown() {
+        let root = synthetic_root("switches");
+        let mut settings: Value = serde_json::from_str(&fixture()).unwrap();
+        let rt = settings["runtime"].as_object_mut().unwrap();
+        for (k, v) in [
+            ("retryOnce", true), ("arkVisionRescue", false), ("mumuVisionRescue", true),
+            ("visionAllowReward", true), ("supervisor", true), ("keepScreenOn", false),
+            ("abortOnMaaStallWarning", false),
+        ] {
+            rt.insert(k.to_string(), json!(v));
+        }
+        settings["notify"] = json!({"toast": true});
+        let text = serde_json::to_string_pretty(&settings).unwrap();
+        put_synthetic(&root, &text, false, false);
+        let before_flags = runtime_flags(&settings);
+        let flips: [(&str, bool); 8] = [
+            ("runtime.retryOnce", false), ("runtime.arkVisionRescue", true), ("runtime.mumuVisionRescue", false),
+            ("runtime.visionAllowReward", false), ("runtime.supervisor", false), ("runtime.keepScreenOn", true),
+            ("notify.toast", false), ("runtime.abortOnMaaStallWarning", true),
+        ];
+        let edits: Vec<Value> = flips.iter().map(|(k, v)| {
+            let short = k.strip_prefix("runtime.").unwrap_or(k);
+            json!({"key": k, "value": v, "base": before_flags[short].clone()})
+        }).collect();
+        let r = save_plan_locked(&root, edits).unwrap();
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(settings_path(&root)).unwrap()).unwrap();
+        let after_flags = runtime_flags(&after);
+        for (k, v) in flips {
+            let short = k.strip_prefix("runtime.").unwrap_or(k);
+            assert_eq!(after_flags[short], json!(v), "开关没落盘：{k}");
+        }
+        assert_eq!(after["runtime"]["quitAssistantAfter"], json!(true), "别的键必须原样");
+        assert_eq!(after["ark"]["defaultStage"], json!("CE-5"));
+
+        // 缺键：runtime_flags 给 Null，不补默认；保存一个缺键项必须被拒（不写盘、不建备份）。
+        let missing = json!({"runtime": {"retryOnce": true}});
+        assert_eq!(runtime_flags(&missing)["supervisor"], Value::Null);
+        let root2 = synthetic_root("switches-missing");
+        put_synthetic(&root2, &serde_json::to_string_pretty(&missing).unwrap(), false, false);
+        let err = save_plan_locked(&root2, vec![json!({"key":"runtime.supervisor","value":true,"base":null})]).unwrap_err();
+        assert!(err.contains("没有 runtime.supervisor") || err.contains("没有"), "{err}");
+        let unk = runtime_flags(&json!({"runtime": {"retryOnce": "true"}}));
+        assert_eq!(unk["retryOnce"], Value::Null, "类型不对也必须是 Null");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root2).unwrap();
+    }
+
+    #[test]
+    fn synthetic_noop_does_not_write_or_backup() {
+        let root = synthetic_root("noop");
+        let original = put_synthetic(&root, &fixture(), true, true);
+        let r = save_plan_locked(&root, vec![
+            json!({"key":"ark.defaultStage","value":"CE-5","base":"CE-5"}),
+        ]).unwrap();
+        assert_eq!(r["changed"], json!([]));
+        assert_eq!(fs::read(settings_path(&root)).unwrap(), original);
+        assert!(!root.join("backups").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn synthetic_default_stage_cannot_be_cleared_but_legacy_empty_noop_is_safe() {
+        let root = synthetic_root("empty-stage");
+        let original = put_synthetic(&root, &fixture(), false, false);
+        for empty in ["", ",，、;； "] {
+            let err = save_plan_locked(&root, vec![
+                json!({"key":"ark.defaultStage","value":empty,"base":"CE-5"}),
+            ]).unwrap_err();
+            assert!(err.contains("至少留一关"), "{err}");
+            assert_eq!(fs::read(settings_path(&root)).unwrap(), original);
+            assert!(!root.join("backups").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+
+        let root = synthetic_root("legacy-empty-stage");
+        let legacy = fixture().replacen("\"defaultStage\": \"CE-5\"", "\"defaultStage\": \"\"", 1);
+        let original = put_synthetic(&root, &legacy, false, false);
+        let r = save_plan_locked(&root, vec![
+            json!({"key":"ark.defaultStage","value":"","base":""}),
+        ]).unwrap();
+        assert_eq!(r["changed"], json!([]));
+        assert_eq!(fs::read(settings_path(&root)).unwrap(), original);
+        assert!(!root.join("backups").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn fixture() -> String {
@@ -2696,21 +3722,11 @@ mod selftest {
         assert!(s[..8].chars().all(|c| c.is_ascii_digit()));
     }
 
-    /// 拿真配置当"版式样本"：每枚白名单键取到的文本区间，解析回来必须跟 JSON 值逐等。
-    /// 只读，不写；仓库里没有 settings.json 时跳过（CI/移植环境）。
+    /// 合成版式样本：每枚白名单键取到的文本区间，解析回来必须跟 JSON 值逐等。
     #[test]
-    fn real_settings_spans_line_up() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/settings.json");
-        let raw = match fs::read(&p) {
-            Ok(b) => b,
-            Err(_) => {
-                eprintln!("SKIP real_settings_spans_line_up：仓库根 config/settings.json 不在，只读样本测试跳过");
-                return;
-            }
-        };
-        let body = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) { &raw[3..] } else { &raw[..] };
-        let text = std::str::from_utf8(body).unwrap();
-        let v: Value = serde_json::from_str(text).expect("真配置得是合法 JSON");
+    fn synthetic_settings_spans_line_up() {
+        let text = fixture();
+        let v: Value = serde_json::from_str(&text).expect("合成配置得是合法 JSON");
         let keys = [
             "ark.defaultStage",
             "ark.finishAllSanityWith",
@@ -2746,7 +3762,7 @@ mod selftest {
             let spec = spec_for(k).unwrap();
             match get_path(&v, k) {
                 Some(value) => {
-                    let (vs, ve) = value_span(text, &spec).unwrap_or_else(|| panic!("{k} 定位不到"));
+                    let (vs, ve) = value_span(&text, &spec).unwrap_or_else(|| panic!("{k} 定位不到"));
                     let span: Value = serde_json::from_str(text[vs..ve].trim())
                         .unwrap_or_else(|e| panic!("{k} 的文本区间不合法：{e}"));
                     if span != *value {
@@ -2756,7 +3772,7 @@ mod selftest {
                 }
                 None => {
                     // 旧配置可以缺可选键；写盘本就拒绝补键。缺键与定位不到必须分开判。
-                    assert!(value_span(text, &spec).is_none(), "{k} 实际缺键，文本定位却报在位");
+                    assert!(value_span(&text, &spec).is_none(), "{k} 实际缺键，文本定位却报在位");
                     eprintln!("SKIP {k}：真实配置缺这个可选键");
                 }
             }
@@ -2839,6 +3855,85 @@ mod selftest {
         m
     }
 
+    fn maa_base_of(text: &str, idx: usize) -> serde_json::Map<String, Value> {
+        let v: Value = serde_json::from_str(text).unwrap();
+        v["Configurations"]["Default"]["TaskQueue"][idx].as_object().unwrap().clone()
+    }
+
+    fn maa_patch_base(text: &str, idx: usize, patch: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+        let all = maa_base_of(text, idx);
+        patch.keys().map(|k| (k.clone(), all.get(k).cloned().unwrap_or(Value::Null))).collect()
+    }
+
+    fn maa_apply(text: &str, idx: usize, ty: &str, name: &str, patch: &serde_json::Map<String, Value>) -> Result<(String, Vec<String>), String> {
+        let base = maa_patch_base(text, idx, patch);
+        apply_task_patch(text, idx, ty, name, patch, &base)
+    }
+
+    #[test]
+    fn maa_base_contract_rejects_missing_extra_stale_and_noop() {
+        let t = maa_fixture();
+        let patch = patch_of(vec![("UseMedicine", json!(true))]);
+        let base = patch_of(vec![("UseMedicine", json!(false))]);
+        assert!(apply_task_patch(&t, 0, "Fight", "理智作战", &patch, &serde_json::Map::new()).unwrap_err().contains("键集合"));
+        let mut extra = base.clone();
+        extra.insert("MedicineCount".to_string(), json!(0));
+        assert!(apply_task_patch(&t, 0, "Fight", "理智作战", &patch, &extra).unwrap_err().contains("键集合"));
+        let mut stale = base.clone();
+        stale.insert("UseMedicine".to_string(), json!(true));
+        assert!(apply_task_patch(&t, 0, "Fight", "理智作战", &patch, &stale).unwrap_err().contains("base"));
+        let same = patch_of(vec![("UseMedicine", json!(false)), ("MedicineCount", json!(0))]);
+        let same_base = patch_of(vec![("UseMedicine", json!(false)), ("MedicineCount", json!(0))]);
+        let (out, changed) = apply_task_patch(&t, 0, "Fight", "理智作战", &same, &same_base).unwrap();
+        assert!(changed.is_empty());
+        assert_eq!(out, t, "no-op 必须逐字节返回原文本，保存层因此不会备份或写盘");
+    }
+
+    #[test]
+    fn maa_public_projection_masks_paths_and_save_rejects_sentinel() {
+        let raw = json!({"Filename":"C:\\private\\maa.exe","nested":[
+            {"filename":"","Other":"relative/file.json"},
+            {"Filename":"relative.exe"},
+            {"Path":"\\\\server\\share\\x"},{"Path":"/srv/m9a/x"},{"Path":"D:/private/x"}
+        ]});
+        let safe = maa_public_value(&raw);
+        let text = serde_json::to_string(&safe).unwrap();
+        assert!(!text.contains("private"));
+        assert!(!text.contains("server"));
+        assert_eq!(safe["Filename"], json!(CONFIGURED_SENTINEL));
+        assert_eq!(safe["nested"][0]["filename"], json!(""));
+        assert_eq!(safe["nested"][0]["Other"], json!("relative/file.json"));
+        assert_eq!(safe["nested"][1]["Filename"], json!(CONFIGURED_SENTINEL));
+        assert_eq!(safe["nested"][2]["Path"], json!(CONFIGURED_SENTINEL));
+        assert_eq!(safe["nested"][3]["Path"], json!(CONFIGURED_SENTINEL));
+        assert_eq!(safe["nested"][4]["Path"], json!(CONFIGURED_SENTINEL));
+        let t = maa_fixture().replace("\"UseMedicine\": false", "\"UseMedicine\": false, \"Filename\": \"C:\\\\private\\\\maa.exe\"");
+        let rows = task_rows_from(&t, &[], &[]).unwrap();
+        assert_eq!(rows[0]["cfg"]["Filename"], json!(CONFIGURED_SENTINEL));
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+        let patch = patch_of(vec![("UseMedicine", json!(CONFIGURED_SENTINEL))]);
+        let base = maa_patch_base(&t, 0, &patch);
+        assert!(apply_task_patch(&t, 0, "Fight", "理智作战", &patch, &base).unwrap_err().contains("哨兵"));
+    }
+
+    #[test]
+    fn maa_full_readback_checks_bytes_and_whole_document() {
+        let expected = json!({"keep":{"nested":[1,2,3]},"changed":true});
+        let bytes = b"{\r\n  \"keep\": {\"nested\": [1, 2, 3]},\r\n  \"changed\": true\r\n}\r\n".to_vec();
+        assert!(verify_config_bytes(&bytes, &bytes, &expected, "MAA").is_ok());
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(&bytes);
+        assert!(verify_config_bytes(&bom, &bom, &expected, "MAA").is_ok());
+        assert!(verify_config_bytes(&bytes, &bom, &expected, "MAA").unwrap_err().contains("原始字节"));
+        let reformatted = br#"{"changed":true,"keep":{"nested":[1,2,3]}}"#.to_vec();
+        assert!(verify_config_bytes(&reformatted, &reformatted, &expected, "MAA").is_ok());
+        assert!(verify_config_bytes(&reformatted, &bytes, &expected, "MAA").unwrap_err().contains("原始字节"));
+        let mut other = expected.clone();
+        other["keep"]["nested"][0] = json!(9);
+        assert!(verify_config_bytes(&bytes, &bytes, &other, "MAA").unwrap_err().contains("整份配置"));
+        assert!(verify_config_bytes(b"not-json", b"not-json", &expected, "MAA").is_err());
+    }
+
     #[test]
     fn maa_patch_keeps_bytes_and_line_endings() {
         let t = maa_fixture();
@@ -2847,7 +3942,7 @@ mod selftest {
             ("MedicineCount", json!(3)),
             ("StagePlan", json!(["TL-9", "CE-5"])),
         ]);
-        let (out, changed) = apply_task_patch(&t, 0, "Fight", "理智作战", &p).unwrap();
+        let (out, changed) = maa_apply(&t, 0, "Fight", "理智作战", &p).unwrap();
         assert_eq!(changed.len(), 3);
         let v: Value = serde_json::from_str(&out).unwrap();
         let q = &v["Configurations"]["Default"]["TaskQueue"][0];
@@ -2870,7 +3965,7 @@ mod selftest {
         let bad = |pairs: Vec<(&str, Value)>| {
             let dbg = format!("{pairs:?}");
             let p = patch_of(pairs);
-            let r = apply_task_patch(&t, 0, "Fight", "理智作战", &p);
+            let r = maa_apply(&t, 0, "Fight", "理智作战", &p);
             assert!(r.is_err(), "应当拒写：{dbg}");
         };
         bad(vec![("Name", json!("别的"))]);
@@ -2880,9 +3975,9 @@ mod selftest {
         bad(vec![("MedicineCount", json!("三"))]);
         bad(vec![("UseMedicine", json!(1))]);
         // 索引/名字/类型对不上 → 拒（防止队列刚变过时改错条）。
-        assert!(apply_task_patch(&t, 9, "Fight", "理智作战", &patch_of(vec![("UseMedicine", json!(true))])).is_err());
-        assert!(apply_task_patch(&t, 0, "Mall", "理智作战", &patch_of(vec![("UseMedicine", json!(true))])).is_err());
-        assert!(apply_task_patch(&t, 0, "Fight", "剩余理智", &patch_of(vec![("UseMedicine", json!(true))])).is_err());
+        assert!(apply_task_patch(&t, 9, "Fight", "理智作战", &patch_of(vec![("UseMedicine", json!(true))]), &maa_patch_base(&t, 0, &patch_of(vec![("UseMedicine", json!(true))]))).is_err());
+        assert!(apply_task_patch(&t, 0, "Mall", "理智作战", &patch_of(vec![("UseMedicine", json!(true))]), &maa_patch_base(&t, 0, &patch_of(vec![("UseMedicine", json!(true))]))).is_err());
+        assert!(apply_task_patch(&t, 0, "Fight", "剩余理智", &patch_of(vec![("UseMedicine", json!(true))]), &maa_patch_base(&t, 0, &patch_of(vec![("UseMedicine", json!(true))]))).is_err());
     }
 
     #[test]
@@ -2897,7 +3992,7 @@ mod selftest {
             ("BlackFlowStartRewards", json!("Pegasus, BaiZe, GoldenCrow")),
             ("BlackFlowStartRewardPriority", json!(priority)),
         ]);
-        let (out, changed) = apply_task_patch(&t, 0, "Roguelike", "自动肉鸽", &p).unwrap();
+        let (out, changed) = maa_apply(&t, 0, "Roguelike", "自动肉鸽", &p).unwrap();
         assert_eq!(changed.len(), 5);
         let v: Value = serde_json::from_str(&out).unwrap();
         let q = &v["Configurations"]["Default"]["TaskQueue"][0];
@@ -2916,7 +4011,7 @@ mod selftest {
     fn maa_patch_rooms_and_noop() {
         let t = maa_fixture();
         let p = patch_of(vec![("RoomList", json!([{"Room": "Power", "IsEnabled": false}]))]);
-        let (out, changed) = apply_task_patch(&t, 1, "Infrast", "基建换班", &p).unwrap();
+        let (out, changed) = maa_apply(&t, 1, "Infrast", "基建换班", &p).unwrap();
         assert_eq!(changed, vec!["RoomList".to_string()]);
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["Configurations"]["Default"]["TaskQueue"][1]["RoomList"][0]["IsEnabled"], json!(false));
@@ -2928,28 +4023,28 @@ mod selftest {
         let keep_extra = patch_of(vec![("RoomList", json!([{
             "Room": "Power", "IsEnabled": false, "FutureFlag": {"keep": 1}
         }]))]);
-        let (out, _) = apply_task_patch(&rich, 1, "Infrast", "基建换班", &keep_extra).unwrap();
+        let (out, _) = maa_apply(&rich, 1, "Infrast", "基建换班", &keep_extra).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["Configurations"]["Default"]["TaskQueue"][1]["RoomList"][0]["FutureFlag"], json!({"keep": 1}));
         // 面板不能借房间开关改写/删除未知字段，也不能增删或重排房间。
         let bad_extra = patch_of(vec![(
             "RoomList", json!([{"Room": "Power", "IsEnabled": false, "FutureFlag": {"keep": 2}}])
         )]);
-        assert!(apply_task_patch(&rich, 1, "Infrast", "基建换班", &bad_extra).is_err());
+        assert!(maa_apply(&rich, 1, "Infrast", "基建换班", &bad_extra).is_err());
         let missing_extra = patch_of(vec![(
             "RoomList", json!([{"Room": "Power", "IsEnabled": false}])
         )]);
-        assert!(apply_task_patch(&rich, 1, "Infrast", "基建换班", &missing_extra).is_err());
+        assert!(maa_apply(&rich, 1, "Infrast", "基建换班", &missing_extra).is_err());
         let resized = patch_of(vec![(
             "RoomList", json!([
                 {"Room": "Power", "IsEnabled": false, "FutureFlag": {"keep": 1}},
                 {"Room": "Mfg", "FutureFlag": {"keep": 1}}
             ])
         )]);
-        assert!(apply_task_patch(&rich, 1, "Infrast", "基建换班", &resized).is_err());
+        assert!(maa_apply(&rich, 1, "Infrast", "基建换班", &resized).is_err());
         // 同一值再改一次：不写、不回键。
         let p = patch_of(vec![("DormThreshold", json!(30))]);
-        let (out2, changed2) = apply_task_patch(&t, 1, "Infrast", "基建换班", &p).unwrap();
+        let (out2, changed2) = maa_apply(&t, 1, "Infrast", "基建换班", &p).unwrap();
         assert!(changed2.is_empty());
         assert_eq!(out2, t);
     }
@@ -2980,6 +4075,10 @@ mod selftest {
         })
     }
 
+    fn m9a_base_fixture() -> Value {
+        json!({"resource":"官服","controller":"ADB","currentController":2,"preset":"","currentTasks":["Bank:Bank"]})
+    }
+
     #[test]
     fn m9a_catalog_uses_keys_and_localized_labels_without_cycles() {
         let defs = json!({
@@ -3001,8 +4100,8 @@ mod selftest {
     fn m9a_child_edit_materializes_default_parent() {
         let t = m9a_fixture();
         let cat = m9a_catalog_fixture();
-        let patch = json!({"name":"测试实例","optionEdits":[
-            {"source":"task","task":0,"path":["柜台特惠","子选项"],"selected_case":"B"}
+        let patch = json!({"name":"测试实例","base":m9a_base_fixture(),"optionEdits":[
+            {"source":"task","task":0,"path":["柜台特惠","子选项"],"selected_case":"B","base":null}
         ]});
         let (out, _) = apply_m9a_instance_patch(&t, "测试实例", &patch, &cat).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -3019,11 +4118,12 @@ mod selftest {
         let cat = m9a_catalog_fixture();
         let patch = json!({
             "name":"测试实例",
+            "base":m9a_base_fixture(),
             "currentTasks":["Bank:Bank","Psychube<|||>Psychube"],
             "optionEdits":[
-                {"source":"task","task":0,"path":["柜台特惠"],"selected_case":"Yes"},
-                {"source":"task","task":0,"path":["柜台特惠","子选项"],"selected_case":"B"},
-                {"source":"task","task":0,"path":["多层"],"selected_cases":["Two","One"]}
+                {"source":"task","task":0,"path":["柜台特惠"],"selected_case":"Yes","base":null},
+                {"source":"task","task":0,"path":["柜台特惠","子选项"],"selected_case":"B","base":null},
+                {"source":"task","task":0,"path":["多层"],"selected_cases":["Two","One"],"base":null}
             ]
         });
         let (out, changed) = apply_m9a_instance_patch(&t, "测试实例", &patch, &cat).unwrap();
@@ -3049,6 +4149,88 @@ mod selftest {
     }
 
     #[test]
+    fn m9a_base_contract_rejects_missing_stale_and_stale_nodes() {
+        let t = m9a_fixture();
+        let mut cat = m9a_catalog_fixture();
+        cat["resources"].as_array_mut().unwrap().push(json!({"name":"外服","controllers":["ADB","PC"]}));
+        let run = |p: Value| apply_m9a_instance_patch(&t, "测试实例", &p, &cat);
+        assert!(run(json!({"currentTasks":["Bank:Bank","Psychube<|||>Psychube"]})).unwrap_err().contains("缺 base"));
+        let mut stale_root = m9a_base_fixture();
+        stale_root["resource"] = json!("旧资源");
+        assert!(run(json!({"base":stale_root,"resource":"外服"})).unwrap_err().contains("base.resource 已过期"));
+        let mut stale_controller = m9a_base_fixture();
+        stale_controller["controller"] = json!("PC");
+        assert!(run(json!({"base":stale_controller,"controller":"PC"})).unwrap_err().contains("base.controller 已过期"));
+        let mut stale_preset = m9a_base_fixture();
+        stale_preset["preset"] = json!("旧预设");
+        assert!(run(json!({"base":stale_preset,"preset":"X"})).unwrap_err().contains("base.preset 已过期"));
+        assert!(run(json!({"base":{"resource":"官服"},"optionEdits":[
+            {"source":"task","task":0,"path":["柜台特惠"],"selected_case":"Yes","base":null}
+        ]})).unwrap_err().contains("base.currentTasks"));
+        let with_node = t.replace("  \"TaskItems\": [],", "  \"TaskItems\": [{\"name\":\"Bank\",\"option\":[{\"name\":\"柜台特惠\",\"selected_case\":\"No\",\"index\":1}]}],");
+        let stale_node = json!({"name":"测试实例","base":m9a_base_fixture(),"optionEdits":[
+            {"source":"task","task":0,"path":["柜台特惠"],"selected_case":"Yes","base":{"name":"柜台特惠","selected_case":"Yes","index":0}}
+        ]});
+        assert!(apply_m9a_instance_patch(&with_node, "测试实例", &stale_node, &cat).unwrap_err().contains("base 已过期"));
+        let missing_node_base = json!({"name":"测试实例","base":m9a_base_fixture(),"optionEdits":[
+            {"source":"task","task":0,"path":["柜台特惠"],"selected_case":"Yes"}
+        ]});
+        assert!(run(missing_node_base).unwrap_err().contains("缺 base"));
+    }
+
+    #[test]
+    fn m9a_task_options_use_before_queue_and_valid_base_saves() {
+        let t = m9a_fixture().replace("    \"Bank:Bank\"", "    \"Bank:Bank\",\r\n    \"Psychube<|||>Psychube\"");
+        let mut cat = m9a_catalog_fixture();
+        cat["resources"].as_array_mut().unwrap().push(json!({"name":"外服","controllers":["ADB"]}));
+        let mut base = m9a_base_fixture();
+        base["currentTasks"] = json!(["Bank:Bank","Psychube<|||>Psychube"]);
+        let patch = json!({"name":"测试实例","base":base,
+            "currentTasks":["Psychube<|||>Psychube","Bank:Bank"],
+            "optionEdits":[{"source":"task","task":0,"path":["柜台特惠"],"selected_case":"No","base":null}]
+        });
+        let (out, changed) = apply_m9a_instance_patch(&t, "测试实例", &patch, &cat).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["CurrentTasks"], json!(["Psychube<|||>Psychube","Bank<|||>Bank"]), "目录任务按当前目录 entry 规范化");
+        assert_eq!(v["TaskItems"][0]["name"], json!("Bank"), "task:0 必须命中保存前队列首项，而非重排后的 Psychube");
+        assert_eq!(v["TaskItems"][0]["option"][0]["selected_case"], json!("No"));
+        assert!(changed.iter().any(|x| x == "CurrentTasks"));
+        assert!(changed.iter().any(|x| x.starts_with("TaskItems")));
+        let mut root_base = m9a_base_fixture();
+        root_base["resource"] = json!("官服");
+        root_base["controller"] = json!("adb");
+        assert!(m9a_base_string(root_base.as_object().unwrap(), "controller", &json!({"CurrentControllerName":"ADB"}), "CurrentControllerName").is_ok());
+        let (out, _) = apply_m9a_instance_patch(&t, "测试实例", &json!({"base":root_base,"resource":"外服"}), &cat).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["Resource"], json!("外服"));
+    }
+
+    #[test]
+    fn m9a_scope_and_global_option_bases_are_checked() {
+        let t = m9a_fixture().replace("  \"ResourceOptionItems\": {},", "  \"ResourceOptionItems\": {\"官服\":[{\"name\":\"柜台特惠\",\"selected_case\":\"No\",\"index\":1}]},");
+        let mut cat = m9a_catalog_fixture();
+        cat["resourceOptions"] = json!({"官服":cat["tasks"][0]["options"]});
+        cat["globalOptions"] = json!([cat["tasks"][0]["options"][0]]);
+        let missing_scope = json!({"base":{"currentTasks":["Bank:Bank"]},"optionEdits":[
+            {"source":"resource","path":["柜台特惠"],"selected_case":"Yes","base":{"name":"柜台特惠","selected_case":"No","index":1}}
+        ]});
+        assert!(apply_m9a_instance_patch(&t, "测试实例", &missing_scope, &cat).unwrap_err().contains("base.resource"));
+        let good = json!({"base":m9a_base_fixture(),"optionEdits":[
+            {"source":"resource","path":["柜台特惠"],"selected_case":"Yes","base":{"name":"柜台特惠","selected_case":"No","index":1}},
+            {"source":"global","path":["柜台特惠"],"selected_case":"No","base":null}
+        ]});
+        let (out, _) = apply_m9a_instance_patch(&t, "测试实例", &good, &cat).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ResourceOptionItems"]["官服"][0]["selected_case"], json!("Yes"));
+        assert_eq!(v["GlobalOptionItems"][0]["selected_case"], json!("No"));
+        let mut stale_number = m9a_base_fixture();
+        stale_number["currentController"] = json!(99);
+        let mut pc_cat = cat.clone();
+        pc_cat["resources"][0]["controllers"] = json!(["ADB","PC"]);
+        assert!(apply_m9a_instance_patch(&t, "测试实例", &json!({"base":stale_number,"controller":"PC"}), &pc_cat).unwrap_err().contains("base.currentController"));
+    }
+
+    #[test]
     fn m9a_checkbox_preserves_unknown_cases_but_rejects_new_ones() {
         let t = m9a_fixture().replace(
             "  \"TaskItems\": [],",
@@ -3057,7 +4239,9 @@ mod selftest {
         let cat = m9a_catalog_fixture();
         let run = |cases: Value| apply_m9a_instance_patch(&t, "测试实例", &json!({
             "name":"测试实例",
-            "optionEdits":[{"source":"task","task":0,"path":["多层"],"selected_cases":cases}]
+            "base":m9a_base_fixture(),
+            "optionEdits":[{"source":"task","task":0,"path":["多层"],"selected_cases":cases,
+                "base":{"name":"多层","selected_cases":["LegacyUnknown","One"]}}]
         }), &cat);
         let (out, _) = run(json!(["Two", "One", "LegacyUnknown"])).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -3098,11 +4282,11 @@ mod selftest {
         assert!(apply_m9a_instance_patch(&t, "别的", &json!({"name":"别的"}), &cat).is_err(), "实例名陈旧编辑必须拒绝");
         assert!(run(json!({"name":"别的"})).is_err(), "patch 身份不能冒用别的实例名");
         assert!(run(json!({"AdbSerial":"x"})).is_err());
-        assert!(run(json!({"currentTasks":["未知<|||>Unknown"]})).is_err());
-        assert!(run(json!({"currentTasks":["Bank<|||>Bank<|||>x"]})).is_err());
-        assert!(run(json!({"controller":"PC"})).is_err(), "官服不支持 PC");
-        assert!(run(json!({"optionEdits":[{"source":"task","task":0,"path":["自定义兑换码"],"selected_case":"x"}]})).is_err());
-        assert!(run(json!({"optionEdits":[{"source":"task","task":0,"path":["不存在"]}]})).is_err());
+        assert!(run(json!({"base":m9a_base_fixture(),"currentTasks":["未知<|||>Unknown"]})).is_err());
+        assert!(run(json!({"base":m9a_base_fixture(),"currentTasks":["Bank<|||>Bank<|||>x"]})).is_err());
+        assert!(run(json!({"base":m9a_base_fixture(),"controller":"PC"})).is_err(), "官服不支持 PC");
+        assert!(run(json!({"base":m9a_base_fixture(),"optionEdits":[{"source":"task","task":0,"path":["自定义兑换码"],"selected_case":"x","base":null}]})).is_err());
+        assert!(run(json!({"base":m9a_base_fixture(),"optionEdits":[{"source":"task","task":0,"path":["不存在"],"base":null}]})).is_err());
         let (same, changed) = run(json!({"name":"测试实例"})).unwrap();
         assert!(changed.is_empty());
         assert_eq!(same, t);

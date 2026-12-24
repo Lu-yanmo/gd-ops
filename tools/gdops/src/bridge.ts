@@ -1,7 +1,7 @@
 // 桥接层：UI 只依赖这个接口。web 浏览器走 DemoBridge（演示数据，与原型逐字同源）；
 // Tauri 壳走 TauriBridge（mode=live：状态走核内 summary，控制走内核 verb / 入口脚本）。
 // shell 表示宿主（web 浏览器 / tauri 桌面壳），mode 表示内核（demo 演示 / live 真实）。
-import type { ActResult, AppInfo, AssistState, CaptureFrame, GameId, Snapshot } from './types';
+import type { ActResult, AppInfo, AssistState, CaptureFrame, GameId, SettingsEdit, SettingsModel, Snapshot } from './types';
 import type { SummaryModel } from './summary';
 import { parseSummary } from './summary';
 import { esc, humanAge, pad } from './util';
@@ -16,6 +16,7 @@ export interface Bridge {
   snapshot(fresh?: boolean): Promise<Snapshot | null>;  // 只读实况；浏览器/demo 恒 null
   captureFrame(game: GameId): Promise<CaptureFrame>;    // 实时画面独立通道；不读配置值到前端
   summary(fresh?: boolean): Promise<SummaryModel | null>; // 核内协议 v2（状态真身）；demo 恒 null
+  summaryError?(): string | null;   // 上次 summary 失败的原因（如 panel-cs.exe 未编译），供日志显示
   chainRun(kind: 'dry'): Promise<ChainStart>;         // 起一轮 -DryRun 预演（只有 Tauri 壳能起）
   chainStop(): Promise<boolean>;                      // 结束本应用起的进程树
   onChainLine(cb: (stream: string, line: string) => void): void;
@@ -26,7 +27,7 @@ export interface Bridge {
   visionAsk(): Promise<string>;      // 只问不点（说明/演示）
   visionAskLive(game: string | null): Promise<ActResult>;  // 真跑 vision-ask.ps1
   latestShot(): Promise<string>;     // 看最新截图
-  fullSettings(): Promise<string>;   // 完整设置
+  fullSettings(): Promise<SettingsModel>;   // 完整设置（安全结构化投影）
   diagnostics(): Promise<string>;    // 诊断打包
   auditEvidence(): Promise<string>;  // 活动审计证据
   setSwitch(key: string, on: boolean): Promise<void>;
@@ -38,13 +39,13 @@ export interface Bridge {
   rescheduleTimes(times: string[]): Promise<ActResult>;    // reschedule-daily.ps1（自提权）
   /* 助手通道（MAA / M9A）：读现状、改计划、几枚真操作。demo 恒不可用。 */
   assistState(): Promise<AssistState | null>;
-  assistSavePlan(edits: { key: string; value: unknown }[]): Promise<ActResult>;
+  assistSavePlan(edits: SettingsEdit[]): Promise<ActResult>;
   assistM9aSwitch(id: string, name: string): Promise<ActResult>;
   assistM9aSaveInstance(id: string, name: string, patch: Record<string, unknown>): Promise<ActResult>;
   assistMaaSetTask(kind: string, enable: boolean): Promise<ActResult>;
   assistMaaSetAll(enable: boolean): Promise<ActResult>;
   /* 右侧二级框：一条 MAA 任务的若干键（原位改写；MAA 在跑拒写） */
-  assistMaaSaveTask(idx: number, taskType: string, name: string, patch: Record<string, unknown>): Promise<ActResult>;
+  assistMaaSaveTask(idx: number, taskType: string, name: string, patch: Record<string, unknown>, base: Record<string, unknown>): Promise<ActResult>;
   assistMaaClose(): Promise<ActResult>;
   assistArkStart(): Promise<ActResult>;
   assistM9aStop(): Promise<ActResult>;
@@ -65,6 +66,7 @@ export class DemoBridge implements Bridge {
     return { ok: false, state: 'unsupported', error: '浏览器演示模式不捕获真实游戏画面' };
   }
   async summary(): Promise<SummaryModel | null> { return null; }
+  summaryError(): string | null { return null; }
   async chainRun(_kind: 'dry'): Promise<ChainStart> { return { ok: false, error: '浏览器演示模式不起进程（桌面壳里才有预演）' }; }
   async chainStop(): Promise<boolean> { return false; }
   onChainLine(_cb: (stream: string, line: string) => void): void { /* 演示无流 */ }
@@ -84,8 +86,14 @@ export class DemoBridge implements Bridge {
   async latestShot(): Promise<string> {
     return '取 <code>state/rescue/*-before.png</code> 与 <code>state/vision/ark-launcher-*.png</code> 按 LastWriteTime 最新一枚；<code>calls.jsonl</code> 的 image 字段反查请求。<br>演示占位帧，不真读图。';
   }
-  async fullSettings(): Promise<string> {
-    return '分区（对照 panel-cs 配置页）：<div class="sec">PATHS</div><code>maaDir / m9aDir / arknightsExe / mumuDir / vmIndex</code><div class="sec">视觉与通知</div><code>visionModel / visionBaseUrl / visionApiKey / notify.webhook</code><div class="sec">说明</div>路径与 Key 不进快捷区；清空视觉 Key 等破坏性操作留在此层并二次确认。';
+  async fullSettings(): Promise<SettingsModel> {
+    const item = (key: string, label: string, control: SettingsModel['groups'][number]['items'][number]['control'], value: unknown, choices: SettingsModel['groups'][number]['items'][number]['choices'] = []): SettingsModel['groups'][number]['items'][number] =>
+      ({ key, label, control, value, base: value, choices, status: 'known', writable: control !== 'readonly' && control !== 'secret', danger: false, hint: '演示配置；桌面壳读取真实安全投影' });
+    return { ok: true, settingsPresent: true, note: '浏览器演示模式不写配置', groups: [
+      { id: 'runtime', label: '运行与监督', hint: '演示控件', items: [item('runtime.retryOnce', '失败重试一次', 'toggle', true), item('runtime.supervisor', '启用监督进程', 'toggle', false)] },
+      { id: 'ark', label: '明日方舟', hint: '演示控件', items: [item('ark.defaultStage', '默认关卡', 'multi', '1-7', [{ value: '1-7', label: '1-7' }]), { ...item('ark.farmTargets', '补刷材料目标', 'farm', [], [{ value: 'material', label: '示例材料' }]), stageChoices: [{ value: '1-7', label: '1-7' }] }] },
+      { id: 'paths', label: '路径与部署', hint: '只报状态', items: [item('paths.maaDir', 'MAA 目录', 'readonly', '已配置'), item('runtime.visionApiKey', '视觉密钥', 'secret', '未配置')] },
+    ] };
   }
   async diagnostics(): Promise<string> {
     return '门账（静态 Check 现量）：<code>test-ark 56 · test-r1999 46 · test-modules 90 · test-lib 43</code> · check-ps51 编码/行尾守卫。<br>打包到桌面 / 先打临时目录（panel-cs 诊断页同行为）。演示不真打包。';
@@ -102,12 +110,12 @@ export class DemoBridge implements Bridge {
   async markFlag(_flag: string): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不写门状态' }; }
   async rescheduleTimes(_times: string[]): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不重注册定时' }; }
   async assistState(): Promise<AssistState | null> { return null; }
-  async assistSavePlan(_edits: { key: string; value: unknown }[]): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
+  async assistSavePlan(_edits: SettingsEdit[]): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
   async assistM9aSwitch(_id: string, _name: string): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
   async assistM9aSaveInstance(_id: string, _name: string, _patch: Record<string, unknown>): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
   async assistMaaSetTask(_kind: string, _enable: boolean): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
   async assistMaaSetAll(_enable: boolean): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
-  async assistMaaSaveTask(_idx: number, _taskType: string, _name: string, _patch: Record<string, unknown>): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
+  async assistMaaSaveTask(_idx: number, _taskType: string, _name: string, _patch: Record<string, unknown>, _base: Record<string, unknown>): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不改配置' }; }
   async assistMaaClose(): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
   async assistArkStart(): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
   async assistM9aStop(): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
@@ -196,10 +204,23 @@ export class TauriBridge extends DemoBridge {
     }
   }
 
+  private summaryErr: string | null = null;
+
   // 状态真身：核内 emit-panel-summary（协议 v2）。解析失败就回 null，让上层显示"读不出"而不是旧值装新。
   override async summary(): Promise<SummaryModel | null> {
-    try { return parseSummary(await this.invoke('panel_summary')); } catch { return null; }
+    try {
+      const raw = await this.invoke('panel_summary');
+      const m = parseSummary(raw);
+      this.summaryErr = m ? null : '内核 summary 返回了无法解析的形态';
+      return m;
+    } catch (e) {
+      // 缺 panel-cs.exe / 找不到根 / 内核 verb 失败时把原因留下来，不让上层只显示一句模糊的"读不出"。
+      this.summaryErr = String(e);
+      return null;
+    }
   }
+
+  override summaryError(): string | null { return this.summaryErr; }
 
   private async act(cmd: string, args?: Record<string, unknown>): Promise<ActResult> {
     try {
@@ -242,7 +263,30 @@ export class TauriBridge extends DemoBridge {
     } catch { return null; }
   }
 
-  override async assistSavePlan(edits: { key: string; value: unknown }[]): Promise<ActResult> {
+  override async fullSettings(): Promise<SettingsModel> {
+    const raw = await this.invoke('assist_full_settings');
+    const v = raw as Partial<SettingsModel> | null;
+    if (!v || v.ok !== true || typeof v.settingsPresent !== 'boolean' || !Array.isArray(v.groups)) {
+      throw new Error('完整设置回执形态异常');
+    }
+    const controls = new Set(['select', 'multi', 'toggle', 'readonly', 'secret', 'weekday', 'farm']);
+    for (const group of v.groups) {
+      if (!group || typeof group.id !== 'string' || typeof group.label !== 'string' || typeof group.hint !== 'string' || !Array.isArray(group.items)) {
+        throw new Error('完整设置分组形态异常');
+      }
+      for (const item of group.items) {
+        if (!item || typeof item.key !== 'string' || typeof item.label !== 'string' || !controls.has(item.control)
+          || !Array.isArray(item.choices) || typeof item.writable !== 'boolean' || typeof item.danger !== 'boolean'
+          || typeof item.hint !== 'string' || !['known', 'missing', 'wrong_type'].includes(item.status)
+          || !Object.prototype.hasOwnProperty.call(item, 'value') || !Object.prototype.hasOwnProperty.call(item, 'base')) {
+          throw new Error('完整设置配置项形态异常');
+        }
+      }
+    }
+    return v as SettingsModel;
+  }
+
+  override async assistSavePlan(edits: SettingsEdit[]): Promise<ActResult> {
     return this.act('assist_save_plan', { edits });
   }
 
@@ -262,8 +306,8 @@ export class TauriBridge extends DemoBridge {
     return this.act('assist_maa_set_all', { enable });
   }
 
-  override async assistMaaSaveTask(idx: number, taskType: string, name: string, patch: Record<string, unknown>): Promise<ActResult> {
-    return this.act('assist_maa_save_task', { idx, taskType, name, patch });
+  override async assistMaaSaveTask(idx: number, taskType: string, name: string, patch: Record<string, unknown>, base: Record<string, unknown>): Promise<ActResult> {
+    return this.act('assist_maa_save_task', { idx, taskType, name, patch, base });
   }
 
   override async assistMaaClose(): Promise<ActResult> { return this.act('assist_maa_close'); }
@@ -312,21 +356,32 @@ export class TauriBridge extends DemoBridge {
     if (!s || !s.ok) {
       return '<div class="sec">只读快照不可用</div>找不到仓库根目录：把 <code>gdops.exe</code> 放在仓库内（认 <code>daily-clear.ps1</code> + <code>lib\\common.ps1</code>），或设环境变量 <code>GDOPS_ROOT</code> 指向仓库根。<div class="sec">平台</div>' + esc((s && s.platform ? s.platform : 'unknown') + '/' + (s && s.arch ? s.arch : '?'));
     }
+    const m = await this.summary();
+    if (!m) {
+      return '<div class="sec">状态真身不可用</div>核内 <code>emit-panel-summary</code> 解析失败或未返回。<div class="sec">环境</div>根目录 <code>' + esc(s.root || '') + '</code> · 版本 <b>v' + esc(s.version || '?') + '</b> · ' + esc(s.platform) + '/' + esc(s.arch);
+    }
     const today = todayStr();
     const rows = (s.history || []).filter((r) => r.time.slice(0, 10) === today);
     const todayHtml = rows.length
       ? rows.map((r) => esc(r.time.slice(11)) + ' ' + esc(r.game) + ' ' + (r.status === 'ok' ? '<b class="mok">ok</b>' : '<b class="mcrit">' + esc(r.status) + '</b>')).join(' · ')
       : '<span class="mut">今天还没有记录</span>';
-    const procs = (s.procs || []).map((p) => esc(p.name) + ' ' + (p.running ? '<b class="mok">运行中</b>' : '<span class="mut">未运行</span>')).join(' · ');
-    const gate = s.arkGate
-      ? esc(s.arkGate.date) + ' · ' + esc(s.arkGate.stage) + ' · ' + (s.arkGate.entered ? '<b class="mok">进得去</b>' : '<b class="mwarn">未进</b>') + '（' + esc(s.arkGate.evidence) + '）'
+    const gateRow = m.gates.find((g) => m.games.some((x) => x.id === g.game) && (g.kind === 'ok' || g.kind === 'warn'));
+    const gate = gateRow
+      ? '<b class="' + (gateRow.kind === 'ok' ? 'mok' : 'mwarn') + '">' + esc(gateRow.text) + '</b>'
       : '<span class="mut">无活动门记录</span>';
     const logLine = s.log
       ? '<code>' + esc(s.log.name) + '</code> · ' + humanAge(s.log.ageSecs) + '前 · ' + mb(s.log.size) + ' · 目录共 ' + s.log.files + ' 本'
       : '<span class="mut">无 run 日志</span>';
-    const beat = s.supervision
-      ? '<code>' + esc(s.supervision.file) + '</code> · ' + humanAge(s.supervision.ageSecs) + '前 · 尾段 ' + s.supervision.beats + ' 拍'
-      : '<b class="mwarn">无监督心跳文件</b>';
+    let beat: string;
+    if (m.sv) {
+      beat = '<code>' + esc(m.sv.text) + '</code>';
+      if (m.sv.details.length) beat += ' · ' + esc(m.sv.details.join(' · '));
+      beat += ' <span class="m' + (m.sv.kind === 'ok' ? 'ok' : m.sv.kind === 'warn' ? 'warn' : 'crit') + '">●</span>';
+    } else {
+      beat = '<b class="mwarn">无监督心跳文件</b>';
+    }
+    const alive = s.run?.alive ? '<b class="mok">运行中</b>' : '<span class="mut">未运行</span>';
+    const procs = '任务锁 ' + alive + (s.vision ? ' · vision 调用 ' + s.vision.calls + ' 次 · ' + humanAge(s.vision.ageSecs) + '前' : '');
     return '<div class="sec">环境</div>根目录 <code>' + esc(s.root || '') + '</code> · 版本 <b>v' + esc(s.version || '?') + '</b> · ' + esc(s.platform) + '/' + esc(s.arch) +
       '<br>settings.json ' + (s.settingsPresent ? '<b class="mok">在位</b>（只判存在，不读值）' : '<b class="mwarn">缺失</b>（跑 setup.ps1）') +
       '<br>模块注册表：' + ((s.modules && s.modules.length) ? s.modules.map(esc).join(' / ') + '（lib/*-module.ps1）' : '<b class="mwarn">没有模块文件</b>') +
@@ -334,7 +389,7 @@ export class TauriBridge extends DemoBridge {
       '<div class="sec">今日判定（' + esc(today) + '）</div>' + todayHtml +
       '<div class="sec">活动门</div>' + gate +
       '<div class="sec">日志 / 心跳</div>' + logLine + '<br>' + beat +
-      '<div class="sec">说明</div>只读接入阶段：快照全部来自现场文件与进程表，不点火、不写配置；运行接入在下一阶段。';
+      '<div class="sec">说明</div>只读接入阶段：状态真身来自核内 <code>emit-panel-summary</code>（协议 v2），快照只做环境/历史/日志/锁/视觉辅助；不点火、不写配置。';
   }
 
   override async dryRun(): Promise<string> {
@@ -371,27 +426,59 @@ export class TauriBridge extends DemoBridge {
       '<div class="sec">说明</div>只读阶段只列路径，不内嵌图片；模型调用账见 <code>state/vision/calls.jsonl</code>。';
   }
 
-  override async fullSettings(): Promise<string> {
-    const s = await this.snapshot();
-    const present = s && s.settingsPresent ? '<b class="mok">在位</b>（只判存在）' : '<b class="mwarn">缺失</b>';
-    return '只读阶段不读 <code>config/settings.json</code> 的任何值（Key 永不进界面）。<div class="sec">分区（键名）</div>PATHS：<code>maaDir / m9aDir / arknightsExe / mumuDir / vmIndex</code><div class="sec">视觉与通知</div><code>visionModel / visionBaseUrl / visionApiKey / notify.webhook</code><div class="sec">配置件</div>settings.json ' + present + ' · 路径与 Key 不进快捷区；清空视觉 Key 等破坏性操作留待设置页（下一阶段）。';
-  }
-
   override async diagnostics(): Promise<string> {
-    const s = await this.snapshot();
-    if (!s || !s.ok) return '只读快照不可用。';
-    const mods = (s.modules || []).join(' / ') || '—';
-    const hist = (s.history || []).length;
-    const log = s.log ? esc(s.log.name) + ' · ' + humanAge(s.log.ageSecs) + '前 · ' + mb(s.log.size) + ' · 共 ' + s.log.files + ' 本' : '无';
-    return '<div class="sec">模块 / 日志 / 历史</div>模块：' + esc(mods) + '<br>日志：' + log + '<br>history.csv 快照尾段：' + hist + ' 行' +
-      '<div class="sec">说明</div>诊断打包未接（下一阶段：打临时目录 zip 并给路径）。';
+    try {
+      const raw = await this.invoke('pack_diagnostics');
+      const env = raw as { ok?: unknown; data?: Record<string, unknown>; error?: unknown } | null;
+      if (!env || env.ok !== true || !env.data) {
+        const err = env && env.error != null ? String(env.error) : '';
+        return '<div class="sec">诊断打包</div><span class="mcrit">内核 pack-diagnostics 读不出' + (err ? '：' + esc(err) : '') + '</span>';
+      }
+      const d = env.data;
+      if (d.Ok !== true) {
+        return '<div class="sec">诊断打包</div><span class="mcrit">打包失败：' + esc(String(d.Error ?? '未知错误')) + '</span>';
+      }
+      const zip = typeof d.Zip === 'string' ? d.Zip : '';
+      return '<div class="sec">诊断打包 · 完成</div>' +
+        'zip：<code>' + esc(zip) + '</code><br>' +
+        '日志 ' + esc(String(d.Logs ?? 0)) + ' 份 · 监督件 ' + esc(String(d.Supervision ?? 0)) + ' 份<br>' +
+        '<div class="sec">包内清单</div>' +
+        '读数.txt（emit-panel-summary 原文）· 配置摘要.txt（visionApiKey / webhook 已抹）· 版本.txt · history.csv · logs/run-*.log（最多 5 本）· 监督.txt / 监督流水.txt（最近 200 拍）' +
+        '<div class="sec">说明</div>只打临时目录预览，不弹窗体检（要带 status.ps1 -Offline 的桌面版包请用面板-C# 主控台）。';
+    } catch (e) {
+      return '<div class="sec">诊断打包</div><span class="mcrit">打包失败：' + esc(String(e)) + '</span>';
+    }
   }
 
   override async auditEvidence(): Promise<string> {
-    const s = await this.snapshot();
-    const a = s ? s.audit : null;
-    return '<div class="sec">1999 进度审计</div>' + (a ? '<code>' + esc(a.file) + '</code> · ' + humanAge(a.ageSecs) + '前' : '<span class="mut">目录里还没有记录</span>') +
-      '<div class="sec">说明</div>只读阶段只列最新一枚；ts/eventKey/verdict/acked 解析与 png 预览在下一阶段。';
+    try {
+      const raw = await this.invoke('audit_evidence');
+      const env = raw as { ok?: unknown; data?: Record<string, unknown>; error?: unknown } | null;
+      if (!env || env.ok !== true || !env.data) {
+        const err = env && env.error != null ? String(env.error) : '';
+        return '<div class="sec">1999 进度审计</div><span class="mcrit">内核 read-1999-audit 读不出' + (err ? '：' + esc(err) : '') + '</span>';
+      }
+      const d = env.data;
+      if (d.Found !== true) {
+        return '<div class="sec">1999 进度审计</div><span class="mut">目录 state\\1999-progress-audit 里还没有审计结果</span>' +
+          '<div class="sec">说明</div>跑一轮活动审计后（tools\\1999-event-audit.ps1）这里会出现最新结果。';
+      }
+      const s = (k: string): string => (typeof d[k] === 'string' ? d[k] as string : '');
+      const verdict = s('Verdict') || '—';
+      const cls = verdict === 'yes' ? 'mok' : verdict === 'no' ? 'mcrit' : 'mwarn';
+      let text = s('Text');
+      if (text.length > 2000) text = text.slice(0, 2000) + '…';
+      return '<div class="sec">1999 进度审计</div>' +
+        '文件 <code>' + esc(s('File')) + '</code> · ' + esc(s('Ts')) +
+        '<br>活动 <code>' + esc(s('EventKey')) + '</code> ' + esc(s('EventTip')) +
+        '<br>判定 <b class="' + cls + '">' + esc(verdict) + '</b> · acked=' + (d.Acked === true ? 'true' : 'false') + ' · apply=' + (d.Apply === true ? 'true' : 'false') +
+        ' · 模型 ' + esc(s('Model') || '—') +
+        '<div class="sec">模型原话</div>' + esc(text || '（无）') +
+        '<div class="sec">证据 / 说明</div>' + (d.HasPng === true ? '截图存在（' + 'state/1999-progress-audit/' + esc(s('File').replace(/\.json$/i, '.png')) + '）' : '没有截图记录') +
+        '<br>verdict=unknown/no 且未 ack 时活动保持待确认；只有明确 yes 才会自动 ack。面板只读内核结果，不重算。';
+    } catch (e) {
+      return '<div class="sec">1999 进度审计</div><span class="mcrit">审计证据读不出：' + esc(String(e)) + '</span>';
+    }
   }
 }
 

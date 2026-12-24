@@ -53,18 +53,18 @@ async function apply(frame: CaptureFrame, token: number, game: string): Promise<
   if (!frame.image) { view({ state: 'failed', error: '画面回执缺少图像', note: '', stale: true, fps: 0 }); return false; }
   const img = document.getElementById('previewImg') as HTMLImageElement | null;
   if (!img) return false;
+  // 只解码一次：直接给可见 img 换 src 并 await decode（浏览器解码完成后才绘到屏上）。
+  // 旧写法「new Image 解码一次 + img.src 再解码一次」每帧双重 JPEG 解码，是低帧率的一个原因。
+  img.src = frame.image;
   try {
-    // 先在内存图片上解码；解码期间切路/暂停/隐藏，晚回执不会写进可见画面。
-    const next = new Image();
-    next.src = frame.image;
-    await next.decode();
+    await img.decode();
   } catch {
     if (token !== generation || game !== S.sel || !S.live.capture.active || document.hidden) return false;
+    img.removeAttribute('src');
     view({ state: 'failed', error: '实时画面解码失败', note: '', stale: true, fps: 0 });
     return false;
   }
   if (token !== generation || game !== S.sel || !S.live.capture.active || document.hidden) return false;
-  img.src = frame.image;
   const shownAt = performance.now();
   renderedAt = renderedAt.filter((at) => shownAt - at <= 1200);
   renderedAt.push(shownAt);

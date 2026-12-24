@@ -43,10 +43,18 @@ function chip(label: string, on: boolean, yes: string): string {
   return '<span class="qChip' + (on ? ' on' : '') + '">' + esc(label) + ' <b>' + esc(on ? yes : '否') + '</b></span>';
 }
 
+// 这一路的助手是哪个：live 看内核 GAME|id|short|assistant 的 assistant 列（注册表驱动，不再写死 r1999）；
+// demo（无 summary）沿用演示映射 r1999→M9A。
+function assistantFor(gameId: string): string {
+  const g = S.model?.games.find((x) => x.id === gameId);
+  if (g && g.assistant) return g.assistant;
+  return gameId === 'r1999' ? 'm9a' : 'maa';
+}
+
 function renderQueue(): void {
   const el = $('#queue');
   if (!el) return;
-  const wantM9a = S.sel === 'r1999';
+  const wantM9a = assistantFor(S.sel) === 'm9a';
   const en = $('#qEn');
   if (en) en.textContent = 'QUEUE · ' + (wantM9a ? 'M9A' : 'MAA');
   if (!bridge) return;

@@ -17,7 +17,7 @@ export interface SummaryModel {
   entry: string;
   engine: string;
   root: string;
-  games: { id: string; short: string }[];
+  games: { id: string; short: string; assistant: string }[];   // assistant: 这一路用的助手（maa / m9a，来自 GAME|id|short|assistant）
   time: SummaryRow[];
   last: SummaryRow[];
   gates: SummaryRow[];
@@ -62,7 +62,7 @@ export function parseSummary(env: unknown): SummaryModel | null {
         // 六列：HEADER|ids|entry|engineName|engineTarget|root；root 在末列，缺列时退回 engineTarget。
         m.entry = f[2] || ''; m.engine = f[3] || ''; m.root = f[5] || f[4] || '';
         break;
-      case 'GAME': m.games.push({ id: f[1] || '', short: f[2] || f[1] || '' }); break;
+      case 'GAME': m.games.push({ id: f[1] || '', short: f[2] || f[1] || '', assistant: (f[3] || '').toLowerCase() }); break;
       case 'TIME': m.time.push(row(f, false)); break;
       case 'LAST': m.last.push(row(f, true)); break;
       case 'GATE': m.gates.push(row(f, true)); break;

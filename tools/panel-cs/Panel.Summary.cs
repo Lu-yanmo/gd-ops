@@ -134,7 +134,14 @@ namespace GdPanel
                   EngineName(c.EngineTarget) + "|" + c.EngineTarget + "|" + c.Root);
 
             foreach (GdPanelModule m in c.Games)
-                o.Add("GAME|" + m.Id + "|" + (m.ShortName.Length > 0 ? m.ShortName : m.Id));
+            {
+                // 第 4 列 = 这一路用的助手库名（maa / m9a，取自模块清单 AssistantLib 去 .ps1 后缀）。
+                // 旧消费者只读 f[1]/f[2]，多一列向后兼容；前端用它来选「任务队列」该显示 MAA 还是 M9A，
+                // 不再把游戏 id 写死成 r1999 ⇒ M9A。
+                string asst = m.AssistantLib;
+                if (asst.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)) asst = asst.Substring(0, asst.Length - 4);
+                o.Add("GAME|" + m.Id + "|" + (m.ShortName.Length > 0 ? m.ShortName : m.Id) + "|" + asst);
+            }
 
             foreach (GdSummaryRow r in TimeRows(c)) o.Add("TIME|" + r.Kind + "|" + r.Text);
             foreach (GdSummaryRow r in LastRows(c)) o.Add("LAST|" + r.Kind + "|" + r.Game + "|" + r.Text);

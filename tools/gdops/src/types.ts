@@ -314,3 +314,28 @@ export interface SettingsItem {
 export interface SettingsGroup { id: string; label: string; hint: string; items: SettingsItem[] }
 export interface SettingsModel { ok: boolean; settingsPresent: boolean; groups: SettingsGroup[]; note?: string }
 export interface SettingsEdit { key: string; value: unknown; base: unknown }
+
+/* ── 需求管家（tools/gdagent 机读口：agent-plan / agent-run + state/agent 只读视图） ── */
+export interface AgentJournalRow { ts?: string; op?: string; path?: string; old?: unknown; new?: unknown; items?: number }
+export interface AgentPlanSummary { id: string; created: string; items: number; reply: string }
+export interface AgentState {
+  ok: boolean;
+  python: string | null;
+  running: boolean;
+  busy: boolean;
+  journal: AgentJournalRow[];
+  plans: AgentPlanSummary[];
+  calls?: { calls: number; mtime: number };
+}
+export interface AgentPlanItem { desc?: string; args?: string[] }
+export interface AgentPlanResult {
+  ok: boolean; error?: string; why?: string; reply?: string; plan_id?: string; created?: string;
+  items?: AgentPlanItem[]; exit?: number; stderr?: string[];
+}
+export interface AgentRunItem { desc?: string; args?: string[]; status?: string; exit?: number | null; detail?: string }
+export interface AgentRunResult {
+  ok: boolean; error?: string; why?: string; plan_id?: string; created?: string;
+  results?: AgentRunItem[]; exit?: number; stderr?: string[];
+}
+export interface AgentRollbackOp { path?: string; old?: unknown; new?: unknown }
+export interface AgentRollbackResult { ok: boolean; error?: string; why?: string; dry?: boolean; ops?: AgentRollbackOp[]; text?: string; exit?: number }

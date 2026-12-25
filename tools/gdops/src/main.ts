@@ -17,6 +17,7 @@ import { startLive, kick } from './live';
 import { initPreview } from './preview';
 import { chain, startDry, stopChain, syncChainButtons } from './chain';
 import { openAssist } from './assist';
+import { openAgent } from './agent';
 import { openFullSettings } from './settings';
 import { drawerOpen } from './drawer';
 import { initQueue, autoOpenDrawer } from './queue';
@@ -127,6 +128,7 @@ $('#healthBtn').addEventListener('click', () => {
   void bridge.health().then((h) => openModal(t, h));
 });
 $('#assistBtn').addEventListener('click', () => openAssist(bridge));
+$('#agentBtn').addEventListener('click', () => openAgent(bridge));
 // AI 模型按钮不在 drawer.ts 的「外部点击自动收回」豁免名单（[data-g],[data-drawer-toggle]）里，
 // 不拦截冒泡的话同一个 click 冒到 document → onDoc 认为点了外面 → 抽屉刚开就被关掉（闪一下消失）。
 $('#aiBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openFullSettings(bridge, 'vision'); });

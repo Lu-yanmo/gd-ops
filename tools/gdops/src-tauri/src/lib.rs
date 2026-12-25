@@ -1,6 +1,7 @@
 // 壳后端：app_info（平台/架构/版本现量）+ 本地只读快照（live_snapshot）+ 打开日志目录
 // + 单链预演（chain_run/chain_stop）+ 控制通道（summary/真点火/停止/门旗标/改定时/只问不点）
-// + 助手通道（MAA/M9A 读数、计划改写、几枚真操作）。
+// + 助手通道（MAA/M9A 读数、计划改写、几枚真操作）+ 需求管家（agent_plan/agent_run/agent_state）。
+mod agent;
 mod assist;
 mod capture;
 mod chain;
@@ -106,6 +107,29 @@ async fn vision_ask_live(game: Option<String>) -> Result<serde_json::Value, Stri
         .map_err(|e| e.to_string())?
 }
 
+blocking_cmd!(agent_state, agent::agent_state);
+
+#[tauri::command]
+async fn agent_plan(ask: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || agent::agent_plan(ask))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn agent_run(plan_id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || agent::agent_run(plan_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn agent_rollback(dry: bool) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || agent::agent_rollback(dry))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 blocking_cmd!(assist_state, assist::state);
 blocking_cmd!(assist_full_settings, assist::full_settings);
 blocking_cmd!(assist_maa_close, assist::maa_close);
@@ -186,6 +210,10 @@ pub fn run() {
             mark_flag,
             reschedule,
             vision_ask_live,
+            agent_state,
+            agent_plan,
+            agent_run,
+            agent_rollback,
             assist_state,
             assist_full_settings,
             assist_save_plan,

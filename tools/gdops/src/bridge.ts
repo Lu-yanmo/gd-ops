@@ -1,7 +1,7 @@
 // 桥接层：UI 只依赖这个接口。web 浏览器走 DemoBridge（演示数据，与原型逐字同源）；
 // Tauri 壳走 TauriBridge（mode=live：状态走核内 summary，控制走内核 verb / 入口脚本）。
 // shell 表示宿主（web 浏览器 / tauri 桌面壳），mode 表示内核（demo 演示 / live 真实）。
-import type { ActResult, AppInfo, AssistState, CaptureFrame, GameId, SettingsEdit, SettingsModel, Snapshot } from './types';
+import type { ActResult, AgentPlanResult, AgentRollbackResult, AgentRunResult, AgentState, AppInfo, AssistState, CaptureFrame, GameId, SettingsEdit, SettingsModel, Snapshot } from './types';
 import type { SummaryModel } from './summary';
 import { parseSummary } from './summary';
 import { esc, humanAge, pad } from './util';
@@ -52,6 +52,11 @@ export interface Bridge {
   assistMumuStart(): Promise<ActResult>;
   assistMumuStop(): Promise<ActResult>;
   assistM9aUpdate(): Promise<ActResult>;
+  /* 需求管家（tools/gdagent 的 agent-plan / agent-run 机读口 + state/agent 只读视图）。demo 恒不可用。 */
+  agentState(): Promise<AgentState | null>;
+  agentPlan(ask: string): Promise<AgentPlanResult>;
+  agentRun(planId: string): Promise<AgentRunResult>;
+  agentRollback(dry: boolean): Promise<AgentRollbackResult>;
 }
 
 const DEMO_INFO: AppInfo = { app: 'gd-ops', version: '0.1.0', platform: 'web', arch: '—' };
@@ -122,6 +127,10 @@ export class DemoBridge implements Bridge {
   async assistMumuStart(): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
   async assistMumuStop(): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
   async assistM9aUpdate(): Promise<ActResult> { return { ok: false, error: '浏览器演示模式不起进程' }; }
+  async agentState(): Promise<AgentState | null> { return null; }
+  async agentPlan(_ask: string): Promise<AgentPlanResult> { return { ok: false, error: '浏览器演示模式没有需求管家（tools/gdagent 只在桌面壳里跑）' }; }
+  async agentRun(_planId: string): Promise<AgentRunResult> { return { ok: false, error: '浏览器演示模式没有需求管家' }; }
+  async agentRollback(_dry: boolean): Promise<AgentRollbackResult> { return { ok: false, error: '浏览器演示模式没有需求管家' }; }
 }
 
 interface Invoke { (cmd: string, args?: Record<string, unknown>): Promise<unknown> }
@@ -316,6 +325,50 @@ export class TauriBridge extends DemoBridge {
   override async assistMumuStart(): Promise<ActResult> { return this.act('assist_mumu_start'); }
   override async assistMumuStop(): Promise<ActResult> { return this.act('assist_mumu_stop'); }
   override async assistM9aUpdate(): Promise<ActResult> { return this.act('assist_m9a_update'); }
+
+  override async agentState(): Promise<AgentState | null> {
+    try {
+      const raw = await this.invoke('agent_state');
+      const v = raw as Partial<AgentState> | null;
+      if (!v || v.ok !== true) return null;
+      return {
+        ok: true,
+        python: typeof v.python === 'string' ? v.python : null,
+        running: v.running === true,
+        busy: v.busy === true,
+        journal: Array.isArray(v.journal) ? v.journal : [],
+        plans: Array.isArray(v.plans) ? v.plans : [],
+        calls: v.calls,
+      };
+    } catch { return null; }
+  }
+
+  override async agentPlan(ask: string): Promise<AgentPlanResult> {
+    try {
+      const raw = await this.invoke('agent_plan', { ask });
+      const v = raw as Partial<AgentPlanResult> | null;
+      if (v && typeof v.ok === 'boolean') return v as AgentPlanResult;
+      return { ok: false, error: 'agent_plan 返回形态异常' };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  }
+
+  override async agentRun(planId: string): Promise<AgentRunResult> {
+    try {
+      const raw = await this.invoke('agent_run', { planId });
+      const v = raw as Partial<AgentRunResult> | null;
+      if (v && typeof v.ok === 'boolean') return v as AgentRunResult;
+      return { ok: false, error: 'agent_run 返回形态异常' };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  }
+
+  override async agentRollback(dry: boolean): Promise<AgentRollbackResult> {
+    try {
+      const raw = await this.invoke('agent_rollback', { dry });
+      const v = raw as Partial<AgentRollbackResult> | null;
+      if (v && typeof v.ok === 'boolean') return v as AgentRollbackResult;
+      return { ok: false, error: 'agent_rollback 返回形态异常' };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  }
 
   override async chainRun(_kind: 'dry'): Promise<ChainStart> {
     try {

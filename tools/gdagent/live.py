@@ -438,3 +438,21 @@ def plan_execute(root, plan_id):
     return {'ok': r['Ok'], 'why': r['Why'], 'plan_id': pid, 'created': ld['Created'],
             'results': [{'desc': x['Desc'], 'args': list(x['Args']), 'status': x['Status'],
                          'exit': x.get('Exit'), 'detail': x.get('Detail', '')} for x in r['Results']]}
+
+
+def rollback_envelope(root, dry=False):
+    """机读回滚口（面板的「回滚上次变更」）：--dry 只看待回滚清单；不带则真回滚（同 engine.rollback_settings）。
+    不走模型；ops 里的 backup 路径不回传（只给 path/old/new）。"""
+    paths, settings, err = _machine_paths(root)
+    if err:
+        return err
+    ops = EN.rollback_pending(paths)
+    rows = [{'path': EN.ps_str(o.get('path')), 'old': o.get('old'), 'new': o.get('new')} for o in ops]
+    if dry:
+        return {'ok': True, 'why': '' if rows else '上次回滚之后没有变更，不用动', 'dry': True, 'ops': rows}
+    if not rows:
+        return {'ok': False, 'why': '上次回滚之后没有变更，不用动', 'dry': False, 'ops': rows, 'text': ''}
+    txt = EN.rollback_settings(paths)
+    ok = txt.startswith('已回滚')
+    return {'ok': ok, 'why': '' if ok else txt, 'dry': False, 'ops': rows, 'text': txt}
+

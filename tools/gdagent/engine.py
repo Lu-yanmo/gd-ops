@@ -690,17 +690,24 @@ def apply_set_config(paths, norm, backup_done=False):
         return {'Ok': False, 'Detail': '写 %s 失败：%s' % (norm['Path'], exc)}
 
 
-def rollback_settings(paths, dry=False):
-    """上次回滚点之后的所有 set 逆序恢复；恢复本身也写 journal+备份(回滚还能再回滚)。"""
+def rollback_pending(paths):
+    """上次回滚点之后待逆序恢复的 set 条目（公开给机读口 agent-rollback 与 rollback_settings 共用）。"""
     if not paths.journal.is_file():
-        return '没有 journal，没什么可回滚'
+        return []
     with open(str(paths.journal), 'r', encoding='utf-8-sig') as fh:
         lines = [ln for ln in fh.read().splitlines() if ln.strip()]
     since = 0
     for idx, ln in enumerate(lines):
         if '"op":"rollback"' in ln:
             since = idx + 1
-    ops = rollback_plan(lines[since:])
+    return rollback_plan(lines[since:])
+
+
+def rollback_settings(paths, dry=False):
+    """上次回滚点之后的所有 set 逆序恢复；恢复本身也写 journal+备份(回滚还能再回滚)。"""
+    if not paths.journal.is_file():
+        return '没有 journal，没什么可回滚'
+    ops = rollback_pending(paths)
     if not ops:
         return '上次回滚之后没有变更，不用动'
     if dry:

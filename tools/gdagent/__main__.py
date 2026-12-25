@@ -55,6 +55,8 @@ def build_parser():
     s = sub.add_parser("agent-run", help="两击确认·第二击：按第一击回的代号把那份计划真跑掉(stdout 出信封)")
     s.add_argument("--plan", required=True, help="计划代号(形如 20260929-121530-ab12)")
 
+    s = sub.add_parser("agent-rollback", help="机读回滚口：--dry 看待回滚清单；不带则把上次回滚点之后的 set 逆序恢复")
+    s.add_argument("--dry", action="store_true", help="只列出待回滚的项，不写盘")
     s = sub.add_parser("agent-eval", help="对拍批处理口：cases JSONL → 投影结果 JSONL")
     s.add_argument("--cases", required=True)
     s.add_argument("--out", required=True)
@@ -80,6 +82,11 @@ def main(argv=None):
     if args.verb == "agent-run":
         from . import live
         res = live.plan_execute(CFG.ROOT, args.plan)
+        ENV.emit(res)
+        return 0 if res.get("ok") else 1
+    if args.verb == "agent-rollback":
+        from . import live
+        res = live.rollback_envelope(CFG.ROOT, dry=bool(args.dry))
         ENV.emit(res)
         return 0 if res.get("ok") else 1
     if args.verb == "agent-eval":

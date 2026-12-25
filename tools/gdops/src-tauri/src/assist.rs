@@ -48,6 +48,11 @@ fn read_settings(root: &Path) -> Result<Option<Value>, String> {
     Ok(Some(v))
 }
 
+/// 给 agent 模块用：同一个 read_settings（settings 读出来只取 pythonExe 这类路径，不回传前端原文）。
+pub(crate) fn read_settings_pub(root: &Path) -> Result<Option<Value>, String> {
+    read_settings(root)
+}
+
 /* ── JSON 取值：键名大小写不敏感（与 Gd.Ci 同口径），缺键回缺省 ── */
 
 fn ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {

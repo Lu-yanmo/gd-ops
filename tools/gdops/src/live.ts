@@ -39,10 +39,6 @@ export async function startLive(bridge: Bridge): Promise<void> {
     if (chip) { chip.textContent = '本地实况 · 根目录未找到'; chip.classList.add('live'); }
     const core = document.getElementById('coreChip');
     if (core) core.textContent = '—';
-    const beat = document.getElementById('svBeat');
-    if (beat) beat.textContent = '—';
-    const dot = document.getElementById('svDot');
-    if (dot) dot.className = 'dot warn';
     const mt = document.getElementById('modeTag');
     if (mt) mt.textContent = 'LOCAL · 实况（根目录未找到）';
     S.pushLogs([{ lv: 'WARN', html: lineHtml('WARN', '快照不可用：找不到仓库根目录（把 gdops.exe 放进仓库，或设 GDOPS_ROOT）') }]);
@@ -153,25 +149,12 @@ function shortPlan(raw: string | null, _game: string): string | null {
   return cut.length > 24 ? cut.slice(0, 24) + '…' : cut;
 }
 
-// 顶栏：模式芯片/核心版本/监督心跳（从 S.model.sv 文本；缺 SV 家族时 dot=warn）。
+// 顶栏：模式芯片/核心版本/监督心跳已从顶栏移除（心跳读数仍在跑马灯与 04 本路读数面板）。
 function applyTopbar(s: Snapshot): void {
   const chip = document.getElementById('modeChip');
   if (chip) { chip.textContent = '本地实况 LIVE · 受控'; chip.classList.add('live'); }
   const core = document.getElementById('coreChip');
   if (core) core.textContent = '受控 · v' + (s.version || '?');
-  const beat = document.getElementById('svBeat');
-  const dot = document.getElementById('svDot');
-  if (beat) {
-    if (S.model?.sv) {
-      const sv = S.model.sv;
-      beat.textContent = sv.text || '监督心跳';
-      if (sv.details?.length) beat.textContent += ' · ' + sv.details.join(' · ');
-      if (dot) dot.className = 'dot';
-    } else {
-      beat.textContent = '无监督心跳文件';
-      if (dot) dot.className = 'dot warn';
-    }
-  }
   const mt = document.getElementById('modeTag');
   if (mt) mt.textContent = 'LOCAL · 本地实况 · 面板受控';
   const pt = document.getElementById('platTag');

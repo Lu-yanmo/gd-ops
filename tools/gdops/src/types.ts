@@ -301,7 +301,7 @@ export interface SettingsChoice { value: string | number; label: string }
 export interface SettingsItem {
   key: string;
   label: string;
-  control: 'select' | 'multi' | 'toggle' | 'readonly' | 'secret' | 'weekday' | 'farm' | 'text';
+  control: 'select' | 'multi' | 'toggle' | 'readonly' | 'secret' | 'secretEdit' | 'weekday' | 'farm' | 'text';
   value: unknown;
   base: unknown;
   choices: SettingsChoice[];

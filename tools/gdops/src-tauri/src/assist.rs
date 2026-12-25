@@ -1097,6 +1097,21 @@ fn secret_view(settings: &Value, key: &str, label: &str, env: &str, hint: &str) 
     })
 }
 
+/// 只写不读的密钥控件（AI 模型配置里的视觉密钥）：只显示配置状态文本，永不回传旧值；输入框留空=不改。
+fn secret_edit_view(settings: &Value, key: &str, label: &str, env: &str, hint: &str) -> Value {
+    let configured = match get_path(settings, key) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    };
+    let env_ready = !env.is_empty() && std::env::var(env).map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let text = if env_ready { "环境变量已配置（优先于 settings）" }
+        else if configured { "settings 已配置" } else { "未配置" };
+    json!({
+        "key": key, "label": label, "control": "secretEdit", "value": text, "base": Value::Null,
+        "choices": [], "status": "known", "writable": true, "danger": false, "hint": hint
+    })
+}
+
 fn path_view(settings: &Value, key: &str, label: &str) -> Value {
     let configured = matches!(get_path(settings, key), Some(Value::String(s)) if !s.trim().is_empty());
     setting_view(settings, key, label, "readonly", Vec::new(), "本地路径不送进页面；请用配置件或 setup 修改", false,
@@ -1492,7 +1507,7 @@ pub fn full_settings() -> Result<Value, String> {
     let vision = vec![
         setting_view(&settings, "runtime.visionModel", "视觉模型", "text", Vec::new(), "模型名（如 qwen3.8-flash）；下一轮/下一次兜底生效", false, None),
         setting_view(&settings, "runtime.visionBaseUrl", "视觉接口（Base URL）", "text", Vec::new(), "http(s)://…/compatible-mode/v1；保存后自动补 /chat/completions", false, None),
-        secret_view(&settings, "runtime.visionApiKey", "视觉密钥", "DASHSCOPE_API_KEY", "永不回传、不编辑、不清空；改 config\\settings.json 的 runtime.visionApiKey 或设环境变量 DASHSCOPE_API_KEY"),
+        secret_edit_view(&settings, "runtime.visionApiKey", "视觉密钥", "DASHSCOPE_API_KEY", "只写不读：旧值永不回传、不清空（输入框留空=不改）；填新的 API Key 保存即写入 settings；环境变量 DASHSCOPE_API_KEY 优先"),
         setting_view(&settings, "runtime.kbBaseUrl", "知识库接口", "text", Vec::new(), "http(s)://… 可留空；用于知识库检索", false, None),
         setting_view(&settings, "runtime.kbEmbedModel", "向量模型", "text", Vec::new(), "如 text-embedding-v4；可留空", false, None),
         setting_view(&settings, "runtime.kbRerankModel", "重排模型", "text", Vec::new(), "如 gte-rerank-v2；可留空", false, None),
@@ -2859,7 +2874,8 @@ fn spec_for(path: &str) -> Option<Spec> {
         "runtime.supervisor" => ("runtime", None, "supervisor", Bool),
         "runtime.rustEnabled" => ("runtime", None, "rustEnabled", Bool),
         "runtime.kbAgentGame" => ("runtime", None, "kbAgentGame", Str),
-        // AI 模型配置（视觉 / 知识库）：可写的是模型名与接口，密钥仍不在白名单（见 whitelist_is_explicit 测试）。
+        // AI 模型配置（视觉 / 知识库）：模型名、接口与视觉密钥都可写；密钥只写不读（从不回传旧值）。
+        "runtime.visionApiKey" => ("runtime", None, "visionApiKey", Str),
         "runtime.visionModel" => ("runtime", None, "visionModel", Str),
         "runtime.visionBaseUrl" => ("runtime", None, "visionBaseUrl", Str),
         "runtime.kbBaseUrl" => ("runtime", None, "kbBaseUrl", Str),
@@ -2951,6 +2967,17 @@ fn coerce_plan_value(key: &str, kind: Kind, current: &Value, input: &Value) -> R
         let s = input.as_str().ok_or_else(|| "只收字符串".to_string())?;
         let trimmed = s.trim();
         match key {
+            "runtime.visionApiKey" => {
+                // 只写不读：只收非空、最长 400 字、可打印 ASCII（无空白/控制字符）；不回显、不清空。
+                if trimmed.is_empty() { return Err("API Key 不能为空".to_string()); }
+                if trimmed.len() > 400 || s.len() > 410 {
+                    return Err("API Key 太长（≤400 字）".to_string());
+                }
+                if !trimmed.bytes().all(|b| b >= 0x21 && b <= 0x7E) {
+                    return Err("API Key 只能含可打印 ASCII 字符（不能有空格/换行/中文）".to_string());
+                }
+                return Ok(Value::String(trimmed.to_string()));
+            }
             "runtime.visionBaseUrl" | "runtime.kbBaseUrl" => {
                 if trimmed.len() > 400 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     return Err("接口地址不合法（不能含空白/控制字符，最长 400 字）".to_string());
@@ -3206,9 +3233,13 @@ fn save_plan_locked(root: &Path, edits: Vec<Value>) -> Result<Value, String> {
         let current = get_path(&before, &key).ok_or_else(|| {
             format!("settings.json 里没有 {key} 这一项（老配置？跑 setup.ps1 或手动补一行再回来）")
         })?;
-        if let Some(base) = e.get("base") {
-            if base != current {
-                return Err(format!("{key} 已被其他操作修改；请重新打开完整设置后再保存"));
+        // 视觉密钥只写不读：界面从不回传旧值（也没有 base 可对），所以不做「旧值未变」校验；
+        // 写前备份、写后回读仍在，改错了可从 backups 取回。其余键照旧要求 base == 当前值，防并发覆盖。
+        if key != "runtime.visionApiKey" {
+            if let Some(base) = e.get("base") {
+                if base != current {
+                    return Err(format!("{key} 已被其他操作修改；请重新打开完整设置后再保存"));
+                }
             }
         }
         if !kind_known(spec.kind, current) {
@@ -3369,7 +3400,7 @@ mod selftest {
         assert!(spec_for("ark.defaultStage").is_some());
         assert!(spec_for("ark.alsoEnableMainFight").is_some());
         assert!(spec_for("re1999.planToInstance.event").is_some());
-        assert!(spec_for("runtime.visionApiKey").is_none(), "Key 永不在白名单");
+        assert!(spec_for("runtime.visionApiKey").is_some(), "视觉密钥可写（只写不读，旧值永不回传）");
         assert!(spec_for("runtime.timeoutMinutes").is_none());
         assert!(spec_for("ark.keepQueuesEnabled").is_some());
         for k in ["runtime.retryOnce", "runtime.arkVisionRescue", "runtime.mumuVisionRescue", "runtime.visionAllowReward", "runtime.supervisor", "runtime.keepScreenOn", "notify.toast", "runtime.abortOnMaaStallWarning"] {
@@ -3646,7 +3677,7 @@ mod selftest {
         fs::remove_dir_all(root2).unwrap();
     }
 
-    // AI 模型配置分组：模型名/接口可写（校验 + 原位改写 + 回读），密钥仍不在白名单、不回传。
+    // AI 模型配置分组：模型名/接口/视觉密钥可写（校验 + 原位改写 + 回读）；密钥只写不读、不回传。
     #[test]
     fn ai_model_settings_validate_and_roundtrip() {
         let root = synthetic_root("ai-model");
@@ -3663,11 +3694,11 @@ mod selftest {
         });
         put_synthetic(&root, &serde_json::to_string_pretty(&settings).unwrap(), false, false);
 
-        // 白名单：5 枚可写；密钥永不在白名单。
+        // 白名单：模型名/接口/密钥都可写。
         for k in ["runtime.visionModel", "runtime.visionBaseUrl", "runtime.kbBaseUrl", "runtime.kbEmbedModel", "runtime.kbRerankModel"] {
             assert!(spec_for(k).is_some(), "AI 模型键必须在白名单：{k}");
         }
-        assert!(spec_for("runtime.visionApiKey").is_none(), "Key 永不在白名单");
+        assert!(spec_for("runtime.visionApiKey").is_some(), "视觉密钥可写（只写不读）");
 
         // 正常保存：模型名、接口一起改 → 回读一致，别的键原样。
         let r = save_plan_locked(&root, vec![
@@ -3692,6 +3723,23 @@ mod selftest {
         ] {
             let e = save_plan_locked(&root, vec![json!({"key": k, "value": bad, "base": after["runtime"].get(k.rsplit('.').nth(1).unwrap()).cloned().unwrap_or(Value::Null)})]).unwrap_err();
             assert!(!e.is_empty(), "非法值应被拒：{k}={bad}");
+        }
+        assert_eq!(fs::read(settings_path(&root)).unwrap(), before_bytes, "拒写后文件必须原样");
+
+        // 视觉密钥可写（只写不读）：不需要 base（界面不回传旧值），写了回读一致；回执只带键名，不带值。
+        let r = save_plan_locked(&root, vec![json!({"key":"runtime.visionApiKey","value":"  sk-NEW-key-123  ","base": null})]).unwrap();
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["changed"], json!(["runtime.visionApiKey"]));
+        assert!(!r.to_string().contains("sk-NEW-key-123"), "回执不能回传密钥值");
+        let after: Value = serde_json::from_str(&fs::read_to_string(settings_path(&root)).unwrap()).unwrap();
+        assert_eq!(after["runtime"]["visionApiKey"], json!("sk-NEW-key-123"), "应 trim 后写入");
+        assert_eq!(after["runtime"]["visionModel"], json!("qwen3.8-plus"), "别的键原样");
+        // 非法密钥：空 / 含空白（内部） / 含控制字符 / 过长 → 拒且不写盘。
+        let before_bytes = fs::read(settings_path(&root)).unwrap();
+        let long_key = "x".repeat(401);
+        for bad in ["", "sk-有中文", "sk-has space", "sk-has\nnewline", long_key.as_str()] {
+            let e = save_plan_locked(&root, vec![json!({"key":"runtime.visionApiKey","value": bad, "base": null})]).unwrap_err();
+            assert!(e.contains("runtime.visionApiKey"), "非法密钥应被拒：{bad:?}");
         }
         assert_eq!(fs::read(settings_path(&root)).unwrap(), before_bytes, "拒写后文件必须原样");
         fs::remove_dir_all(root).unwrap();

@@ -135,6 +135,20 @@ function field(item: SettingsItem): HTMLElement {
     t.autocomplete = 'off'; t.spellcheck = false;
     t.addEventListener('input', () => { dirty.set(item.key, t.value); changed(); });
     control.append(t);
+  } else if (item.control === 'secretEdit') {
+    // 只写不读的密钥：只显示「已配置/未配置」状态文本（item.value），输入框永远是空的；
+    // 填了才进 dirty，保存时只把新值交给后端（写前备份、写后回读），旧值从不回传。
+    const wrap = node('div', 'setSecret');
+    wrap.append(node('div', 'setSecretState', typeof item.value === 'string' ? item.value : ''));
+    const t = node('input', 'setInput setSecretInput'); t.type = 'password'; t.id = 'set-' + item.key; t.dataset.setSecret = item.key;
+    t.value = ''; t.autocomplete = 'new-password'; t.spellcheck = false;
+    t.placeholder = '输入新的 API Key（留空=不改）';
+    t.addEventListener('input', () => {
+      if (t.value.trim()) dirty.set(item.key, t.value); else dirty.delete(item.key);
+      changed();
+    });
+    wrap.append(t);
+    control.append(wrap);
   }
   row.append(control);
   return row;
@@ -209,6 +223,8 @@ function collect(item: SettingsItem): unknown {
   if (item.control === 'weekday') return dirty.has(item.key) ? dirty.get(item.key) : clone(item.value);
   if (item.control === 'farm') return dirty.has(item.key) ? dirty.get(item.key) : clone(item.value);
   if (item.control === 'text') return dirty.has(item.key) ? dirty.get(item.key) : (typeof item.value === 'string' ? item.value : '');
+  // 只写不读的密钥：不 dirty 时与 base(null) 相等 → 不算未保存改动；dirty 时给新值。
+  if (item.control === 'secretEdit') return dirty.has(item.key) ? dirty.get(item.key) : null;
   return item.value;
 }
 

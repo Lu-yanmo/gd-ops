@@ -608,3 +608,9 @@ body::after{content:"";position:fixed;inset:0;z-index:91;pointer-events:none;opa
 .agJournal,.agPlanRow{padding:2px 0;font-size:10.5px;line-height:1.6;word-break:break-word}
 .agPlanRow code{font-family:var(--font-mono);font-size:10px;color:var(--accent)}
 #modal.busy .mb{opacity:.75}
+
+/* 只写不读的密钥控件（AI 模型配置 · 视觉密钥）：状态文本 + 密码框（永远空白，填了才提交） */
+.setSecret{display:flex;flex-direction:column;gap:3px;min-width:0}
+.setSecretState{font-size:9.5px;line-height:1.5;color:var(--muted)}
+.setControl input.setSecretInput{box-sizing:border-box;width:100%;min-width:0;background:rgba(4,10,18,.92);border:1px solid var(--line-strong);color:var(--text);font-family:var(--font-mono);font-size:11px;padding:4px 7px}
+.setControl input.setSecretInput:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-dim)}

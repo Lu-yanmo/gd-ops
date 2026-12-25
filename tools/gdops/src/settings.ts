@@ -129,6 +129,12 @@ function field(item: SettingsItem): HTMLElement {
     control.append(grid);
   } else if (item.control === 'farm') {
     control.append(farmControl(item));
+  } else if (item.control === 'text') {
+    const t = node('input', 'setInput'); t.type = 'text'; t.id = 'set-' + item.key; t.dataset.setText = item.key;
+    t.value = typeof item.value === 'string' ? item.value : item.value == null ? '' : String(item.value);
+    t.autocomplete = 'off'; t.spellcheck = false;
+    t.addEventListener('input', () => { dirty.set(item.key, t.value); changed(); });
+    control.append(t);
   }
   row.append(control);
   return row;
@@ -202,6 +208,7 @@ function collect(item: SettingsItem): unknown {
   }
   if (item.control === 'weekday') return dirty.has(item.key) ? dirty.get(item.key) : clone(item.value);
   if (item.control === 'farm') return dirty.has(item.key) ? dirty.get(item.key) : clone(item.value);
+  if (item.control === 'text') return dirty.has(item.key) ? dirty.get(item.key) : (typeof item.value === 'string' ? item.value : '');
   return item.value;
 }
 
@@ -249,6 +256,14 @@ function renderModel(model: SettingsModel): void {
     body.append(section);
   }
   active.body.replaceChildren(body); changed();
+  if (focusGroup) {
+    const sec = body.querySelector<HTMLElement>('section[data-set-group="' + focusGroup + '"]');
+    if (sec) {
+      sec.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      sec.classList.add('setFocus');
+      window.setTimeout(() => sec.classList.remove('setFocus'), 2400);
+    }
+  }
 }
 
 let settingsItems: SettingsItem[] = [];
@@ -318,11 +333,14 @@ async function save(): Promise<void> {
 }
 
 let activeBridge: Bridge;
-export function openFullSettings(bridge: Bridge): void {
+let focusGroup = '';
+
+export function openFullSettings(bridge: Bridge, focus = ''): void {
   activeBridge = bridge;
+  focusGroup = focus;
   if (drawerOpen() && drawerKey() === 'settings') { requestSeq++; closeDrawer(); active = null; return; }
   const seq = ++requestSeq;
-  active = openDrawer('完整设置', 'SETTINGS · SAFE EDIT', '', '', 'settings', { anchor: 'right' });
+  active = openDrawer('完整设置', focus === 'vision' ? 'AI MODELS · READ-EDIT' : 'SETTINGS · SAFE EDIT', '', '', 'settings', { anchor: 'right' });
   const handle = active;
   handle.body.append(node('div', 'setLoading', '正在读取完整设置…'));
   const cancel = node('button', 'btn mini', '取消'); cancel.type = 'button'; cancel.addEventListener('click', () => handle.close());

@@ -127,6 +127,7 @@ $('#healthBtn').addEventListener('click', () => {
   void bridge.health().then((h) => openModal(t, h));
 });
 $('#assistBtn').addEventListener('click', () => openAssist(bridge));
+$('#aiBtn')?.addEventListener('click', () => openFullSettings(bridge, 'vision'));
 $('#logdirBtn').addEventListener('click', () => { void bridge.openLogDir().then((h) => openModal('打开日志目录', h)); });
 $('#askBtn').addEventListener('click', async () => {
   if (bridge.mode !== 'live') {

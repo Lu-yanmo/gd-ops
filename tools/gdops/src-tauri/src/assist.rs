@@ -1481,19 +1481,16 @@ pub fn full_settings() -> Result<Value, String> {
         setting_view(&settings, "re1999.shopDoneStopsEvent", "商店完成后停止活动", "toggle", Vec::new(), "下一轮生效", false, None),
         setting_view(&settings, "mumu.vmIndex", "MuMu 实例序号", "select", vms, "候选取自最近一次实况快照；读不到时只保留现值", false, None),
     ];
-    let vision_url = s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "visionBaseUrl");
-    let kb_url = s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "kbBaseUrl");
     let activity_url = s_ci(&ci(&settings, "ark").cloned().unwrap_or(json!({})), "activityApiUrl");
+    // AI 模型配置分组（原「视觉与知识库」）：模型名与接口改为可编辑（白名单 + 格式校验 + 保存时备份/回读）；
+    // 密钥仍只看状态：永不回传、不编辑、不清空（要换 key 请改 config\settings.json 或设环境变量 DASHSCOPE_API_KEY）。
     let vision = vec![
-        setting_view(&settings, "runtime.visionModel", "视觉模型", "readonly", Vec::new(), "模型名以服务端实际支持为准；当前无已验证目录，不开放自由输入", false,
-            Some(s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "visionModel"))),
-        setting_view(&settings, "runtime.visionBaseUrl", "视觉接口", "readonly", Vec::new(), "只显示协议与主机，隐藏路径、查询与凭据", false, Some(safe_url(&vision_url))),
-        secret_view(&settings, "runtime.visionApiKey", "视觉密钥", "DASHSCOPE_API_KEY", "永不回传、不编辑、不清空；优先读环境变量"),
-        setting_view(&settings, "runtime.kbBaseUrl", "知识库接口", "readonly", Vec::new(), "只显示协议与主机，隐藏路径、查询与凭据", false, Some(safe_url(&kb_url))),
-        setting_view(&settings, "runtime.kbEmbedModel", "向量模型", "readonly", Vec::new(), "当前无已验证目录，不开放自由输入", false,
-            Some(s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "kbEmbedModel"))),
-        setting_view(&settings, "runtime.kbRerankModel", "重排模型", "readonly", Vec::new(), "当前无已验证目录，不开放自由输入", false,
-            Some(s_ci(&ci(&settings, "runtime").cloned().unwrap_or(json!({})), "kbRerankModel"))),
+        setting_view(&settings, "runtime.visionModel", "视觉模型", "text", Vec::new(), "模型名（如 qwen3.8-flash）；下一轮/下一次兜底生效", false, None),
+        setting_view(&settings, "runtime.visionBaseUrl", "视觉接口（Base URL）", "text", Vec::new(), "http(s)://…/compatible-mode/v1；保存后自动补 /chat/completions", false, None),
+        secret_view(&settings, "runtime.visionApiKey", "视觉密钥", "DASHSCOPE_API_KEY", "永不回传、不编辑、不清空；改 config\\settings.json 的 runtime.visionApiKey 或设环境变量 DASHSCOPE_API_KEY"),
+        setting_view(&settings, "runtime.kbBaseUrl", "知识库接口", "text", Vec::new(), "http(s)://… 可留空；用于知识库检索", false, None),
+        setting_view(&settings, "runtime.kbEmbedModel", "向量模型", "text", Vec::new(), "如 text-embedding-v4；可留空", false, None),
+        setting_view(&settings, "runtime.kbRerankModel", "重排模型", "text", Vec::new(), "如 gte-rerank-v2；可留空", false, None),
         setting_view(&settings, "runtime.kbAgentGames", "知识库启用游戏", "multi", modules.clone(), "按已注册插件多选；空列表由内核回落到旧单值", false, None),
         setting_view(&settings, "runtime.kbAgentGame", "知识库旧版单游戏", "select", vec![json!({"value":"", "label":"不指定"})].into_iter().chain(modules).collect(), "仅在 kbAgentGames 为空或未配置时生效", false, None),
     ];
@@ -1531,7 +1528,7 @@ pub fn full_settings() -> Result<Value, String> {
             {"id": "runtime-supervisor", "label": "监督与等待", "hint": "监督干预次数整个会话共享；等待分钟不等于强制终止", "items": runtime_supervisor},
             {"id": "ark", "label": "明日方舟", "hint": "计划、队列与补刷；星期按 1~7 保存", "items": ark},
             {"id": "r1999", "label": "1999 / M9A", "hint": "实例候选来自本机 M9A 配置", "items": r1999},
-            {"id": "vision", "label": "视觉与知识库", "hint": "模型与密钥有独立安全边界", "items": vision},
+            {"id": "vision", "label": "AI 模型配置", "hint": "视觉模型/接口可改；密钥只报状态，改 settings.json 或环境变量", "items": vision},
             {"id": "notify", "label": "通知", "hint": "Webhook 只报是否配置", "items": notify},
             {"id": "schedule", "label": "调度", "hint": "改时刻必须重注册计划任务", "items": schedule},
             {"id": "paths", "label": "路径与部署", "hint": "只报状态，不回传本机路径", "items": paths},
@@ -2857,6 +2854,12 @@ fn spec_for(path: &str) -> Option<Spec> {
         "runtime.supervisor" => ("runtime", None, "supervisor", Bool),
         "runtime.rustEnabled" => ("runtime", None, "rustEnabled", Bool),
         "runtime.kbAgentGame" => ("runtime", None, "kbAgentGame", Str),
+        // AI 模型配置（视觉 / 知识库）：可写的是模型名与接口，密钥仍不在白名单（见 whitelist_is_explicit 测试）。
+        "runtime.visionModel" => ("runtime", None, "visionModel", Str),
+        "runtime.visionBaseUrl" => ("runtime", None, "visionBaseUrl", Str),
+        "runtime.kbBaseUrl" => ("runtime", None, "kbBaseUrl", Str),
+        "runtime.kbEmbedModel" => ("runtime", None, "kbEmbedModel", Str),
+        "runtime.kbRerankModel" => ("runtime", None, "kbRerankModel", Str),
         "notify.toast" => ("notify", None, "toast", Bool),
         "notify.writeHistory" => ("notify", None, "writeHistory", Bool),
         "schedule.startWhenAvailable" => ("schedule", None, "startWhenAvailable", Bool),
@@ -2938,6 +2941,36 @@ fn coerce_plan_value(key: &str, kind: Kind, current: &Value, input: &Value) -> R
             int_presets(key).contains(&n) || (current.as_i64() == Some(n) && !int_presets(key).is_empty())
         };
         if !allowed { return Err("不在面板预设中；旧值未变时可原样保留".to_string()); }
+    }
+    if kind == Kind::Str {
+        let s = input.as_str().ok_or_else(|| "只收字符串".to_string())?;
+        let trimmed = s.trim();
+        match key {
+            "runtime.visionBaseUrl" | "runtime.kbBaseUrl" => {
+                if trimmed.len() > 400 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return Err("接口地址不合法（不能含空白/控制字符，最长 400 字）".to_string());
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if !lower.starts_with("https://") && !lower.starts_with("http://") {
+                    return Err("接口地址必须是 http:// 或 https:// 开头的 URL".to_string());
+                }
+                if trimmed.contains('@') { return Err("接口地址里不允许带凭据（@）".to_string()); }
+                return Ok(Value::String(trimmed.to_string()));
+            }
+            "runtime.visionModel" | "runtime.kbEmbedModel" | "runtime.kbRerankModel" => {
+                if key == "runtime.visionModel" && trimmed.is_empty() {
+                    return Err("视觉模型名不能为空".to_string());
+                }
+                if trimmed.len() > 100
+                    || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
+                {
+                    return Err("模型名只能含字母数字和 . _ - : /（最长 100 字）".to_string());
+                }
+                return Ok(Value::String(trimmed.to_string()));
+            }
+            _ => {}
+        }
     }
     coerce(kind, input)
 }
@@ -3606,6 +3639,57 @@ mod selftest {
         assert_eq!(unk["retryOnce"], Value::Null, "类型不对也必须是 Null");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(root2).unwrap();
+    }
+
+    // AI 模型配置分组：模型名/接口可写（校验 + 原位改写 + 回读），密钥仍不在白名单、不回传。
+    #[test]
+    fn ai_model_settings_validate_and_roundtrip() {
+        let root = synthetic_root("ai-model");
+        let settings = json!({
+            "_readme": {"keep": "原样"},
+            "runtime": {
+                "visionModel": "qwen3.8-flash",
+                "visionBaseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                "visionApiKey": "sk-should-never-leave",
+                "kbBaseUrl": "https://kb.example.invalid/compatible-mode/v1",
+                "kbEmbedModel": "text-embedding-v4",
+                "kbRerankModel": "gte-rerank-v2"
+            }
+        });
+        put_synthetic(&root, &serde_json::to_string_pretty(&settings).unwrap(), false, false);
+
+        // 白名单：5 枚可写；密钥永不在白名单。
+        for k in ["runtime.visionModel", "runtime.visionBaseUrl", "runtime.kbBaseUrl", "runtime.kbEmbedModel", "runtime.kbRerankModel"] {
+            assert!(spec_for(k).is_some(), "AI 模型键必须在白名单：{k}");
+        }
+        assert!(spec_for("runtime.visionApiKey").is_none(), "Key 永不在白名单");
+
+        // 正常保存：模型名、接口一起改 → 回读一致，别的键原样。
+        let r = save_plan_locked(&root, vec![
+            json!({"key":"runtime.visionModel","value":"qwen3.8-plus","base":"qwen3.8-flash"}),
+            json!({"key":"runtime.visionBaseUrl","value":"https://dashscope.aliyuncs.com/compatible-mode/v1","base":"https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"}),
+        ]).unwrap();
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let after: Value = serde_json::from_str(&fs::read_to_string(settings_path(&root)).unwrap()).unwrap();
+        assert_eq!(after["runtime"]["visionModel"], json!("qwen3.8-plus"));
+        assert_eq!(after["runtime"]["visionBaseUrl"], json!("https://dashscope.aliyuncs.com/compatible-mode/v1"));
+        assert_eq!(after["runtime"]["visionApiKey"], json!("sk-should-never-leave"), "密钥原样不动");
+        assert_eq!(after["_readme"], json!({"keep": "原样"}));
+
+        // 非法值：非 http(s) 接口、带凭据的 URL、带空白/怪字符的模型名、空视觉模型名都要拒，且不写盘。
+        let before_bytes = fs::read(settings_path(&root)).unwrap();
+        for (k, bad) in [
+            ("runtime.visionBaseUrl", "ftp://x/v1"),
+            ("runtime.visionBaseUrl", "https://user:pw@host/v1"),
+            ("runtime.kbBaseUrl", "not a url"),
+            ("runtime.kbEmbedModel", "bad model name!"),
+            ("runtime.visionModel", ""),
+        ] {
+            let e = save_plan_locked(&root, vec![json!({"key": k, "value": bad, "base": after["runtime"].get(k.rsplit('.').nth(1).unwrap()).cloned().unwrap_or(Value::Null)})]).unwrap_err();
+            assert!(!e.is_empty(), "非法值应被拒：{k}={bad}");
+        }
+        assert_eq!(fs::read(settings_path(&root)).unwrap(), before_bytes, "拒写后文件必须原样");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

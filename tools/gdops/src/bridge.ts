@@ -269,7 +269,7 @@ export class TauriBridge extends DemoBridge {
     if (!v || v.ok !== true || typeof v.settingsPresent !== 'boolean' || !Array.isArray(v.groups)) {
       throw new Error('完整设置回执形态异常');
     }
-    const controls = new Set(['select', 'multi', 'toggle', 'readonly', 'secret', 'weekday', 'farm']);
+    const controls = new Set(['select', 'multi', 'toggle', 'readonly', 'secret', 'weekday', 'farm', 'text']);
     for (const group of v.groups) {
       if (!group || typeof group.id !== 'string' || typeof group.label !== 'string' || typeof group.hint !== 'string' || !Array.isArray(group.items)) {
         throw new Error('完整设置分组形态异常');
